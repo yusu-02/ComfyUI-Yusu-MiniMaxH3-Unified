@@ -22,6 +22,7 @@ MAX_IMAGE_PIXELS = 100_000_000
 MAX_AUDIO_SAMPLE_RATE = 384_000
 MIN_REFERENCE_SECONDS = 2.0
 MAX_REFERENCE_SECONDS = 15.0
+DURATION_EPSILON = 1e-6
 GENERIC_MIME = {"", "application/octet-stream", "binary/octet-stream"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv"}
@@ -75,12 +76,12 @@ def validate_generation_size(width: int, height: int) -> None:
 
 
 def validate_reference_duration(duration: float, label: str = "参考媒体") -> None:
-    if not MIN_REFERENCE_SECONDS <= duration <= MAX_REFERENCE_SECONDS:
+    if not MIN_REFERENCE_SECONDS - DURATION_EPSILON <= duration <= MAX_REFERENCE_SECONDS + DURATION_EPSILON:
         raise ValueError(f"{label}必须为 {MIN_REFERENCE_SECONDS:g}–{MAX_REFERENCE_SECONDS:g} 秒")
 
 
 def validate_audio_duration(duration: float, label: str = "参考音频") -> None:
-    if not np.isfinite(duration) or duration < MIN_REFERENCE_SECONDS:
+    if not np.isfinite(duration) or duration < MIN_REFERENCE_SECONDS - DURATION_EPSILON:
         raise ValueError(f"{label}必须为有限时长且不少于 {MIN_REFERENCE_SECONDS:g} 秒")
 
 
@@ -135,28 +136,23 @@ def _probe_with_pyav(path: Path) -> dict[str, Any]:
             if container.duration is not None
             else 0.0
         )
-        video_durations: list[float] = []
-        audio_durations: list[float] = []
-        for stream in container.streams:
-            duration = (
-                positive_float(stream.duration * stream.time_base)
-                if stream.duration is not None and stream.time_base is not None
-                else 0.0
-            )
-            if stream.type == "video":
-                video_durations.append(duration)
-            elif stream.type == "audio":
-                audio_durations.append(duration)
-        has_video = bool(container.streams.video)
-        has_audio = bool(container.streams.audio)
-        video_duration = max(video_durations, default=0.0) or (container_duration if has_video else 0.0)
-        audio_duration = max(audio_durations, default=0.0) or (container_duration if has_audio else 0.0)
+        # Match the streams selected by load_audio and _decode_video_rgb24.
+        videos = container.streams.video
+        audios = container.streams.audio
+        video_duration = _stream_duration_seconds(videos[0]) if videos else 0.0
+        audio_duration = _stream_duration_seconds(audios[0]) if audios else 0.0
+        # With multiple tracks the container end can belong to a different stream.
+        if len(videos) + len(audios) == 1:
+            if videos and not video_duration:
+                video_duration = container_duration
+            if audios and not audio_duration:
+                audio_duration = container_duration
         return {
             "duration": max(container_duration, video_duration, audio_duration),
             "video_duration": video_duration,
             "audio_duration": audio_duration,
-            "has_video": has_video,
-            "has_audio": has_audio,
+            "has_video": bool(videos),
+            "has_audio": bool(audios),
         }
 
 
@@ -203,22 +199,19 @@ def probe_media(path: Path) -> dict[str, Any]:
             if not isinstance(streams, list):
                 raise ValueError(f"ffprobe 返回了无效流元数据：{path.name}")
             container_duration = positive_float(data.get("format", {}).get("duration"))
-            video_durations = [
-                _duration_from_ffprobe_stream(stream)
-                for stream in streams
-                if isinstance(stream, dict) and stream.get("codec_type") == "video"
-            ]
-            audio_durations = [
-                _duration_from_ffprobe_stream(stream)
-                for stream in streams
-                if isinstance(stream, dict) and stream.get("codec_type") == "audio"
-            ]
+            durations = {}
+            for stream in streams:
+                if not isinstance(stream, dict):
+                    continue
+                kind = stream.get("codec_type")
+                if kind in ("audio", "video") and kind not in durations:
+                    durations[kind] = _duration_from_ffprobe_stream(stream)
             metadata = {
-                "duration": max(container_duration, *video_durations, *audio_durations, 0.0),
-                "video_duration": max(video_durations, default=0.0),
-                "audio_duration": max(audio_durations, default=0.0),
-                "has_video": bool(video_durations),
-                "has_audio": bool(audio_durations),
+                "duration": max(container_duration, *durations.values(), 0.0),
+                "video_duration": durations.get("video", 0.0),
+                "audio_duration": durations.get("audio", 0.0),
+                "has_video": "video" in durations,
+                "has_audio": "audio" in durations,
             }
             if (
                 (metadata["has_video"] and metadata["video_duration"] <= 0)
@@ -257,11 +250,13 @@ def validate_uploaded_file(path: Path, kind: str) -> dict[str, Any]:
     if kind == "video":
         if not metadata["has_video"]:
             raise ValueError("上传文件不含视频流")
-        metadata["duration"] = metadata.get("video_duration") or metadata["duration"]
+        metadata["duration"] = metadata["video_duration"]
     else:
         if not metadata["has_audio"]:
             raise ValueError("上传文件不含音频流")
-        metadata["duration"] = metadata.get("audio_duration") or metadata["duration"]
+        metadata["duration"] = metadata["audio_duration"]
+    if not metadata["duration"]:
+        raise ValueError("无法确定首条媒体轨道的时长，请先导出需要的轨道")
     return metadata
 
 
@@ -302,9 +297,19 @@ def stream_start_seconds(stream: Any) -> float:
 
 
 def _stream_duration_seconds(stream: Any) -> float:
-    if stream is None or stream.duration is None or stream.time_base is None:
+    if stream.duration is not None and stream.time_base is not None:
+        duration = positive_float(stream.duration * stream.time_base)
+        if duration:
+            return duration
+    # Matroska often stores the track end timestamp in a DURATION tag.
+    timestamp = stream.metadata.get("DURATION")
+    if not timestamp:
         return 0.0
-    return positive_float(stream.duration * stream.time_base)
+    try:
+        hours, minutes, seconds = timestamp.split(":")
+        return positive_float(int(hours) * 3600 + int(minutes) * 60 + float(seconds) - stream_start_seconds(stream))
+    except ValueError:
+        return 0.0
 
 
 def _audio_frame_start(frame: Any, stream_start: float, fallback: float) -> float:
@@ -396,7 +401,7 @@ def load_audio(item: dict[str, Any]) -> tuple[dict[str, Any], float]:
             raise ValueError(f"音频采样率无效或过高：{sample_rate} Hz（{item['path']}）")
 
         metadata_duration = positive_float(item.get("audio_duration")) or positive_float(item.get("duration"))
-        audio_duration = metadata_duration or _stream_duration_seconds(stream)
+        audio_duration = _stream_duration_seconds(stream) or metadata_duration
         if audio_duration <= 0 and container.duration is not None:
             audio_duration = positive_float(container.duration / av.time_base)
         if audio_duration <= 0:
@@ -544,16 +549,28 @@ def _decode_video_rgb24(path: Path, start: float, end: float) -> torch.Tensor:
     return result
 
 
+def prepare_video_item(item: dict[str, Any], *, paired: bool) -> dict[str, Any]:
+    # Saved workflows can contain the longest track's duration or a replaced file.
+    path = resolve_media_path(str(item["path"]))
+    metadata = _probe_with_pyav(path)
+    if not metadata["video_duration"]:
+        metadata = validate_uploaded_file(path, "video")
+    return {
+        **item,
+        **metadata,
+        "duration": metadata["video_duration"],
+        "use_audio": bool(item.get("use_audio")) and not paired and metadata["has_audio"],
+    }
+
+
 def load_video(
     item: dict[str, Any],
     output_frames: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any] | None, float, int]:
     path = resolve_media_path(str(item["path"]))
     video_duration = positive_float(item.get("video_duration")) or positive_float(item.get("duration"))
-    metadata: dict[str, Any] | None = None
     if video_duration <= 0:
-        metadata = probe_media(path)
-        video_duration = float(metadata.get("video_duration") or metadata["duration"])
+        video_duration = validate_uploaded_file(path, "video")["video_duration"]
     start_value = item.get("trim_start", 0.0)
     start = min(
         max(
@@ -582,13 +599,6 @@ def load_video(
 
     soundtrack = None
     if item.get("use_audio") and item.get("has_audio") is not False:
-        # Silent uploads persist has_audio=False. Treat stale checked state as
-        # disabled rather than decoding the video and then failing on a missing
-        # audio stream. Older workflows without this metadata are still probed.
-        audio_duration = positive_float(item.get("audio_duration"))
-        if audio_duration <= 0:
-            metadata = metadata or probe_media(path)
-            audio_duration = positive_float(metadata.get("audio_duration"))
         soundtrack, _ = load_audio(
             {
                 "path": item["path"],
@@ -596,7 +606,7 @@ def load_video(
                 "trim_end": end,
                 "align_to_video": True,
                 "timeline_duration": video_duration,
-                "audio_duration": audio_duration,
+                "audio_duration": item.get("audio_duration"),
             }
         )
     return frames, soundtrack, clip_duration, selected_frame_count
@@ -619,9 +629,9 @@ def validate_reference_limits(
     orphan = set(paired_audio) - expected_paired
     if orphan:
         raise ValueError(f"配对音频缺少同编号视频：{', '.join(sorted(orphan))}")
-    if any(not MIN_REFERENCE_SECONDS <= duration <= MAX_REFERENCE_SECONDS for duration in video_durations):
-        raise ValueError("每段参考视频必须为 2–15 秒")
-    if sum(video_durations) > MAX_REFERENCE_SECONDS + 1e-6:
+    for duration in video_durations:
+        validate_reference_duration(duration, "每段参考视频")
+    if sum(video_durations) > MAX_REFERENCE_SECONDS + DURATION_EPSILON:
         raise ValueError("参考视频总时长不能超过 15 秒")
     for duration in audio_durations:
         validate_audio_duration(duration)

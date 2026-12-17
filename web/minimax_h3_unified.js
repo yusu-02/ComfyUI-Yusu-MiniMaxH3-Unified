@@ -21,6 +21,7 @@ const LEGACY_MAX_FRAME_VALUE = 362;
 const WORKFLOW_SCHEMA_VERSION = 23;
 const MEDIA_SUBDIR = "minimax_h3_unified";
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+const PENDING_UPLOADS = new WeakMap();
 
 // Store only downsampled peaks, never decoded AudioBuffer objects. The old
 // implementation fetched and decoded every audio file again whenever the panel
@@ -47,7 +48,8 @@ function clipboardMediaFiles(clipboardData) {
 
 function firstOpenMediaSlot(node, state, kind) {
     const slots = kind === "image" ? IMAGE_SLOTS : kind === "video" ? VIDEO_SLOTS : AUDIO_SLOTS;
-    return slots.find((slot) => !state[slot]?.path && !linked(node, slot)) || null;
+    const pending = PENDING_UPLOADS.get(state);
+    return slots.find((slot) => !pending?.has(slot) && !state[slot]?.path && !linked(node, slot)) || null;
 }
 
 function widget(node, name) {
@@ -506,32 +508,121 @@ function element(tag, properties = {}, children = []) {
     return item;
 }
 
-function button(text, action, variant = "") {
-    const suffix = variant ? ` h3u-button-${variant}` : "";
-    return element("button", { textContent: text, onclick: action, className: `h3u-button${suffix}` });
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ICON_DEFS = {
+    trim: {
+        size: 12,
+        paths: [
+            ["circle", { cx: "6", cy: "6", r: "3" }],
+            ["circle", { cx: "6", cy: "18", r: "3" }],
+            ["line", { x1: "20", y1: "4", x2: "8.12", y2: "15.88" }],
+            ["line", { x1: "14.47", y1: "14.48", x2: "20", y2: "20" }],
+            ["line", { x1: "8.12", y1: "8.12", x2: "12", y2: "12" }],
+        ],
+    },
+    replace: {
+        size: 12,
+        paths: [
+            ["path", { d: "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" }],
+            ["path", { d: "M3 3v5h5" }],
+            ["path", { d: "M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" }],
+            ["path", { d: "M16 16h5v5" }],
+        ],
+    },
+    close: {
+        size: 12,
+        strokeWidth: "2.2",
+        paths: [
+            ["line", { x1: "18", y1: "6", x2: "6", y2: "18" }],
+            ["line", { x1: "6", y1: "6", x2: "18", y2: "18" }],
+        ],
+    },
+    play: {
+        size: 11,
+        fill: "currentColor",
+        stroke: "none",
+        paths: [["polygon", { points: "6 4 20 12 6 20 6 4" }]],
+    },
+    pause: {
+        size: 11,
+        fill: "currentColor",
+        stroke: "none",
+        paths: [
+            ["rect", { x: "6", y: "4", width: "4", height: "16", rx: "1" }],
+            ["rect", { x: "14", y: "4", width: "4", height: "16", rx: "1" }],
+        ],
+    },
+    plug: {
+        size: 14,
+        paths: [
+            ["path", { d: "M12 22v-5" }],
+            ["path", { d: "M9 8V2" }],
+            ["path", { d: "M15 8V2" }],
+            ["path", { d: "M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" }],
+        ],
+    },
+};
+
+function svgIcon(name) {
+    const def = ICON_DEFS[name];
+    if (!def) return document.createTextNode("");
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", String(def.size));
+    svg.setAttribute("height", String(def.size));
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", def.fill || "none");
+    svg.setAttribute("stroke", def.stroke || "currentColor");
+    svg.setAttribute("stroke-width", def.strokeWidth || "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [tag, attrs] of def.paths) {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        svg.append(node);
+    }
+    return svg;
 }
 
-function panelHeading(title, stats = []) {
-    return element("div", { className: "h3u-panel-heading" }, [
-        element("h3", { textContent: title }),
-        element("div", { className: "h3u-badges" }, stats.map((text) =>
-            element("span", { className: "h3u-badge", textContent: text })
-        )),
-    ]);
+function iconButton(iconName, title, onClick, className = "") {
+    return element("button", {
+        type: "button",
+        title,
+        ariaLabel: title,
+        className: `h3u-icon-btn${className ? ` ${className}` : ""}`,
+        onclick: (event) => {
+            event.stopPropagation();
+            onClick(event);
+        },
+    }, [svgIcon(iconName)]);
 }
 
-function sectionHeading(title, hint = "") {
-    return element("div", { className: "h3u-section-heading" }, [
-        element("strong", { textContent: title }),
-        hint ? element("span", { textContent: hint }) : null,
+function ghostButton(label, onClick, active = false) {
+    return element("button", {
+        type: "button",
+        textContent: label,
+        className: `h3u-ghost-btn${active ? " active" : ""}`,
+        onclick: (event) => {
+            event.stopPropagation();
+            onClick(event);
+        },
+    });
+}
+
+function statPill(text, variant, title = "") {
+    const props = { className: `h3u-pill h3u-pill-${variant}`, textContent: text };
+    if (title) props.title = title;
+    return element("span", props);
+}
+
+function sectionHeader(title, dotColor, hint = "") {
+    return element("div", { className: "h3u-sec-head" }, [
+        element("div", { className: "h3u-sec-title" }, [
+            element("span", { className: "h3u-dot", style: `background:${dotColor}` }),
+            document.createTextNode(title),
+        ]),
+        hint ? element("span", { className: "h3u-sec-hint", textContent: hint }) : null,
     ].filter(Boolean));
-}
-
-function helpDetails(summary, children) {
-    return element("details", { className: "h3u-details" }, [
-        element("summary", { textContent: summary }),
-        element("div", { className: "h3u-details-body" }, children),
-    ]);
 }
 
 function hideWidget(widget) {
@@ -606,6 +697,9 @@ async function uploadFile(file) {
     data.append("type", "input");
     data.append("subfolder", MEDIA_SUBDIR);
     const uploadResponse = await api.fetchApi("/upload/image", { method: "POST", body: data });
+    if (uploadResponse.status === 413) {
+        throw new Error("上传失败 (413)，ComfyUI 的 --max-upload-size 或代理上传上限可能低于插件的 512 MiB，请缩小文件或检查上传限制");
+    }
     const uploaded = await readJsonResponse(uploadResponse, "上传");
     if (typeof uploaded.name !== "string" || !uploaded.name) {
         throw new Error("上传服务未返回文件名，请重启 ComfyUI 后重试");
@@ -625,19 +719,9 @@ async function uploadFile(file) {
     return { ...result, name: file.name };
 }
 
-function dropZone(kind, choose) {
-    const names = { image: "图片", video: "视频", audio: "音频" };
-    const zone = element("div", {
-        className: `h3u-drop h3u-drop-${kind}`,
-        tabIndex: 0,
-        role: "button",
-        ariaLabel: `拖拽或选择${names[kind]}`,
-    }, [
-        element("span", { className: "h3u-drop-icon", textContent: kind === "image" ? "▧" : kind === "video" ? "▶" : "♫" }),
-        element("span", { textContent: kind === "image" ? "拖拽图片到这里" : `拖拽${names[kind]}到轨道` }),
-        element("small", { textContent: "或点击选择" }),
-    ]);
-    zone.onclick = () => choose();
+function bindSlotDrop(zone, kind, choose) {
+    zone.tabIndex = 0;
+    zone.setAttribute("role", "button");
     zone.onkeydown = (event) => {
         if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
@@ -661,108 +745,285 @@ function dropZone(kind, choose) {
     return zone;
 }
 
-function trimControls(node, stateWidget, state, slot, item, media, kind, url) {
+async function uploadToSlot(node, stateWidget, state, slot, kind, file, rerender) {
+    const pending = PENDING_UPLOADS.get(state);
+    if (!pending) return;
+    if (pending.has(slot)) throw new Error("该槽位正在上传，请稍后重试");
+    const previous = state[slot];
+    const accept = kind === "image" ? ".png,.jpg,.jpeg,.webp" : kind === "video" ? ".mp4,.webm,.mov,.mkv" : ".wav,.mp3,.flac,.ogg,.m4a,.aac";
+    pending.add(slot);
+    try {
+        const uploaded = file ? await uploadFile(file) : await upload(accept);
+        if (!uploaded || !PENDING_UPLOADS.has(state)) return;
+        if (linked(node, slot) || state[slot] !== previous) {
+            throw new Error("槽位已变更，未使用本次上传的文件");
+        }
+        if (uploaded.kind !== kind) {
+            throw new Error(`该槽位需要${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}，实际上传的是${uploaded.kind || "未知媒体"}`);
+        }
+        state[slot] = { ...uploaded, trim_start: 0, trim_end: uploaded.duration || 0, use_audio: false };
+        setState(node, stateWidget, state);
+        rerender();
+    } finally {
+        pending.delete(slot);
+    }
+}
+
+function makeSlotChooser(node, stateWidget, state, slot, kind, rerender) {
+    return async (file = null) => {
+        try {
+            if (file) {
+                const detected = fileKind(file);
+                if (detected && detected !== kind) {
+                    throw new Error(`该槽位需要${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}，拖入的文件扩展名属于${detected === "image" ? "图片" : detected === "video" ? "视频" : "音频"}`);
+                }
+            }
+            await uploadToSlot(node, stateWidget, state, slot, kind, file, rerender);
+        } catch (error) {
+            alert(error.message);
+        }
+    };
+}
+
+function buildRulerTicks(duration) {
+    const steps = 6;
+    const ticks = [];
+    for (let index = 0; index <= steps; index += 1) {
+        const pct = (index / steps) * 100;
+        const seconds = (duration * index) / steps;
+        const edgeClass = index === 0 ? " first" : index === steps ? " last" : "";
+        ticks.push(element("span", {
+            className: `h3u-ruler-tick${edgeClass}`,
+            style: `left:${pct}%`,
+            textContent: `${seconds.toFixed(1)}s`,
+        }));
+    }
+    return ticks;
+}
+
+function trimControls(node, stateWidget, state, slot, item, media, kind, url, options = {}) {
+    const { title = kind === "video" ? "视频轨道裁剪" : "音频轨道波形裁剪", onClose = null, cardRangeEl = null, rerender = null } = options;
     const rawDuration = Number(item.duration || 0);
     const duration = Number.isFinite(rawDuration) ? Math.max(0, rawDuration) : 0;
     const rawStart = Number(item.trim_start || 0);
     const rawEnd = Number(item.trim_end || duration);
-    const start = Number.isFinite(rawStart) ? Math.min(duration, Math.max(0, rawStart)) : 0;
-    const end = Number.isFinite(rawEnd) ? Math.min(duration, Math.max(start, rawEnd)) : duration;
-    const controls = element("div", { className: `h3u-track h3u-track-${kind}` });
-    controls.onpointerdown = controls.onmousedown = controls.ontouchstart = (event) => event.stopPropagation();
-    const timeline = element("div", { className: "h3u-timeline" });
-    const selection = element("div", { className: "h3u-track-selection" });
-    const startRange = element("input", { type: "range", min: 0, max: duration, step: 0.001, value: start, className: "h3u-track-range h3u-track-start" });
-    const endRange = element("input", { type: "range", min: 0, max: duration, step: 0.001, value: end, className: "h3u-track-range h3u-track-end" });
-    const startNumber = element("input", { type: "number", min: 0, max: duration, step: 0.001, value: start, className: "h3u-number" });
-    const endNumber = element("input", { type: "number", min: 0, max: duration, step: 0.001, value: end, className: "h3u-number" });
-    const durationText = element("span", { className: "h3u-duration" });
-    if (kind === "audio") {
-        const canvas = element("canvas", { width: 1000, height: 70, className: "h3u-track-wave" });
-        canvas.onpointerdown = (event) => event.stopPropagation();
-        timeline.append(canvas);
-        setupWaveformPreview(canvas, url, item);
-    } else {
-        timeline.append(element("span", { className: "h3u-video-track-label", textContent: "视频轨道 · 24 FPS" }));
-    }
-    timeline.append(selection, startRange, endRange);
+    let trimStart = Number.isFinite(rawStart) ? Math.min(duration, Math.max(0, rawStart)) : 0;
+    let trimEnd = Number.isFinite(rawEnd) ? Math.min(duration, Math.max(trimStart, rawEnd)) : duration;
 
-    const update = (source, isStart) => {
-        let value = Math.min(duration, Math.max(0, Number(source.value) || 0));
-        if (isStart) value = Math.min(value, Number(endRange.value) - 0.001);
-        else value = Math.max(value, Number(startRange.value) + 0.001);
-        (isStart ? startRange : endRange).value = value;
-        (isStart ? startNumber : endNumber).value = value.toFixed(3);
-        item[isStart ? "trim_start" : "trim_end"] = value;
+    const themeClass = kind === "paired" ? " pair-theme" : kind === "audio" ? " aud-theme" : "";
+    const pillVariant = kind === "paired" ? "pair" : kind === "audio" ? "aud" : "vid";
+    const controls = element("div", { className: `h3u-trimmer-drawer${themeClass}` });
+    controls.onpointerdown = controls.onmousedown = controls.ontouchstart = (event) => event.stopPropagation();
+
+    const durationPill = statPill("", pillVariant);
+    const headRight = element("div", { className: "h3u-trimmer-head-right" }, [
+        durationPill,
+        onClose ? ghostButton("收起", onClose) : null,
+    ].filter(Boolean));
+
+    const header = element("div", { className: "h3u-trimmer-head" }, [
+        element("div", { className: "h3u-trimmer-title-group" }, [
+            element("span", { className: "h3u-trimmer-icon-badge" }, [svgIcon("trim")]),
+            element("strong", { textContent: title }),
+            element("span", { className: "h3u-trimmer-filename", textContent: item.name || "" }),
+        ]),
+        headRight,
+    ]);
+
+    const timeline = element("div", { className: "h3u-track-lane" });
+    const trackBg = element("div", { className: "h3u-track-bg" });
+    const maskLeft = element("div", { className: "h3u-mask h3u-mask-left" });
+    const maskRight = element("div", { className: "h3u-mask h3u-mask-right" });
+
+    if (kind !== "video") {
+        const canvas = element("canvas", { width: 1000, height: 52, className: "h3u-track-wave" });
+        canvas.onpointerdown = (event) => event.stopPropagation();
+        trackBg.append(canvas);
+        const loadWaveform = setupWaveformPreview(canvas, url, item);
+        if (loadWaveform) headRight.prepend(loadWaveform);
+    } else {
+        const cells = Array.from({ length: 12 }, () => element("div", { className: "h3u-filmstrip-cell" }));
+        trackBg.append(
+            element("div", { className: "h3u-filmstrip-cells" }, cells),
+            element("div", { className: "h3u-track-watermark", textContent: "24 FPS · 拖动左右手柄或框体调整区间" }),
+        );
+    }
+    trackBg.append(maskLeft, maskRight);
+
+    const tipStart = element("span", { className: "h3u-handle-tip" });
+    const tipEnd = element("span", { className: "h3u-handle-tip" });
+    const handleLeft = element("div", { className: "h3u-trim-handle h3u-trim-handle-left" }, [tipStart]);
+    const handleRight = element("div", { className: "h3u-trim-handle h3u-trim-handle-right" }, [tipEnd]);
+    const trimWindow = element("div", { className: "h3u-trim-window" }, [handleLeft, handleRight]);
+    const playhead = element("div", { className: "h3u-playhead" });
+    timeline.append(trackBg, trimWindow, playhead);
+
+    const stage = element("div", { className: "h3u-timeline-stage" }, [
+        element("div", { className: "h3u-ruler" }, buildRulerTicks(duration)),
+        element("div", { className: "h3u-track-lane-wrap" }, [timeline]),
+    ]);
+
+    const startNumber = element("input", { type: "number", min: 0, max: duration, step: 0.001, value: trimStart.toFixed(3), className: "h3u-num-input" });
+    const endNumber = element("input", { type: "number", min: 0, max: duration, step: 0.001, value: trimEnd.toFixed(3), className: "h3u-num-input" });
+
+    const syncTrack = () => {
+        const leftPct = duration > 0 ? (trimStart / duration) * 100 : 0;
+        const rightPct = duration > 0 ? (trimEnd / duration) * 100 : 100;
+        trimWindow.style.left = `${leftPct}%`;
+        trimWindow.style.width = `${Math.max(0, rightPct - leftPct)}%`;
+        maskLeft.style.width = `${leftPct}%`;
+        maskRight.style.width = `${Math.max(0, 100 - rightPct)}%`;
+        tipStart.textContent = `${trimStart.toFixed(2)}s`;
+        tipEnd.textContent = `${trimEnd.toFixed(2)}s`;
+        durationPill.textContent = `选区 ${(trimEnd - trimStart).toFixed(2)}s / ${duration.toFixed(2)}s`;
+        if (document.activeElement !== startNumber) startNumber.value = trimStart.toFixed(3);
+        if (document.activeElement !== endNumber) endNumber.value = trimEnd.toFixed(3);
+        if (cardRangeEl) cardRangeEl.textContent = `${trimStart.toFixed(1)}–${trimEnd.toFixed(1)}s`;
+    };
+
+    const commit = () => {
+        item.trim_start = trimStart;
+        item.trim_end = trimEnd;
         syncTrack();
         setState(node, stateWidget, state);
     };
-    const syncTrack = () => {
-        const left = duration ? Number(startRange.value) / duration * 100 : 0;
-        const right = duration ? Number(endRange.value) / duration * 100 : 100;
-        selection.style.left = `${left}%`;
-        selection.style.width = `${Math.max(0, right - left)}%`;
-        durationText.textContent = `选区 ${(Number(endRange.value) - Number(startRange.value)).toFixed(3)}s`;
+
+    const minGap = duration > 0 ? Math.min(0.05, duration * 0.05) : 0;
+    const startDrag = (event, mode, activeHandle = null) => {
+        if (event.button != null && event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (duration <= 0) return;
+        const bounds = timeline.getBoundingClientRect();
+        const initX = event.clientX;
+        const initStart = trimStart;
+        const initEnd = trimEnd;
+        const span = initEnd - initStart;
+        activeHandle?.classList.add("dragging");
+        timeline.setPointerCapture?.(event.pointerId);
+
+        const timeAt = (clientX) => duration * Math.min(1, Math.max(0, (clientX - bounds.left) / Math.max(1, bounds.width)));
+        const onMove = (pointer) => {
+            pointer.stopPropagation();
+            if (mode === "start") {
+                trimStart = Math.min(initEnd - minGap, Math.max(0, timeAt(pointer.clientX)));
+            } else if (mode === "end") {
+                trimEnd = Math.max(initStart + minGap, Math.min(duration, timeAt(pointer.clientX)));
+            } else if (mode === "move") {
+                const dt = ((pointer.clientX - initX) / Math.max(1, bounds.width)) * duration;
+                const clamped = Math.max(0, Math.min(duration - span, initStart + dt));
+                trimStart = clamped;
+                trimEnd = clamped + span;
+            }
+            commit();
+        };
+        const onStop = (pointer) => {
+            pointer.stopPropagation();
+            activeHandle?.classList.remove("dragging");
+            timeline.removeEventListener("pointermove", onMove);
+            timeline.removeEventListener("pointerup", onStop);
+            timeline.removeEventListener("pointercancel", onStop);
+        };
+        timeline.addEventListener("pointermove", onMove);
+        timeline.addEventListener("pointerup", onStop);
+        timeline.addEventListener("pointercancel", onStop);
     };
-    startRange.oninput = startNumber.onchange = () => update(startRange === document.activeElement ? startRange : startNumber, true);
-    endRange.oninput = endNumber.onchange = () => update(endRange === document.activeElement ? endRange : endNumber, false);
+
+    handleLeft.onpointerdown = (event) => startDrag(event, "start", handleLeft);
+    handleRight.onpointerdown = (event) => startDrag(event, "end", handleRight);
+    trimWindow.onpointerdown = (event) => {
+        if (event.target.closest(".h3u-trim-handle")) return;
+        startDrag(event, "move", null);
+    };
     timeline.onpointerdown = (event) => {
         if (event.button != null && event.button !== 0) return;
-        event.stopPropagation();
+        if (event.target.closest(".h3u-trim-window") || duration <= 0) return;
         const bounds = timeline.getBoundingClientRect();
-        const valueAt = (pointer) => duration * Math.min(1, Math.max(0, (pointer.clientX - bounds.left) / Math.max(1, bounds.width)));
-        const initial = valueAt(event);
-        const isStart = Math.abs(initial - Number(startRange.value)) <= Math.abs(initial - Number(endRange.value));
-        const move = (pointer) => {
-            pointer.stopPropagation();
-            const range = isStart ? startRange : endRange;
-            range.value = valueAt(pointer);
-            update(range, isStart);
-        };
-        const stop = (pointer) => {
-            pointer.stopPropagation();
-            timeline.removeEventListener("pointermove", move);
-            timeline.removeEventListener("pointerup", stop);
-            timeline.removeEventListener("pointercancel", stop);
-        };
-        timeline.setPointerCapture?.(event.pointerId);
-        timeline.addEventListener("pointermove", move);
-        timeline.addEventListener("pointerup", stop);
-        timeline.addEventListener("pointercancel", stop);
-        move(event);
+        const t = duration * Math.min(1, Math.max(0, (event.clientX - bounds.left) / Math.max(1, bounds.width)));
+        const mode = Math.abs(t - trimStart) <= Math.abs(t - trimEnd) ? "start" : "end";
+        if (mode === "start") trimStart = Math.min(trimEnd - minGap, Math.max(0, t));
+        else trimEnd = Math.max(trimStart + minGap, Math.min(duration, t));
+        commit();
+        startDrag(event, mode, mode === "start" ? handleLeft : handleRight);
     };
-    controls.append(
-        element("div", { className: "h3u-track-head" }, [
-            element("strong", { textContent: kind === "video" ? "视频轨道" : "音频轨道" }),
-            durationText,
-        ]),
-        timeline,
-        element("div", { className: "h3u-track-times" }, [
-            element("label", {}, [document.createTextNode("入点 "), startNumber]),
-            element("span", { textContent: `总长 ${duration.toFixed(3)}s` }),
-            element("label", {}, [document.createTextNode("出点 "), endNumber]),
-        ]),
-    );
-    syncTrack();
 
-    if (media instanceof HTMLMediaElement) {
-        const play = button("播放选区", () => {
-            media.currentTime = Number(startRange.value);
-            media.play();
-        });
-        media.ontimeupdate = () => {
-            if (media.currentTime >= Number(endRange.value)) media.pause();
-        };
-        controls.append(element("div", { className: "h3u-track-actions" }, [play, button("暂停", () => media.pause())]));
+    startNumber.onchange = () => {
+        const value = Math.min(duration, Math.max(0, Number(startNumber.value) || 0));
+        trimStart = Math.min(value, Math.max(0, trimEnd - 0.001));
+        commit();
+    };
+    endNumber.onchange = () => {
+        const value = Math.min(duration, Math.max(0, Number(endNumber.value) || 0));
+        trimEnd = Math.max(value, Math.min(duration, trimStart + 0.001));
+        commit();
+    };
+
+    const inputsGroup = element("div", { className: "h3u-trimmer-inputs" }, [
+        element("label", {}, [document.createTextNode("入点"), startNumber, document.createTextNode("s")]),
+        element("label", {}, [document.createTextNode("出点"), endNumber, document.createTextNode("s")]),
+    ]);
+
+    if (kind === "video") {
+        const audioAvailability = videoAudioAvailability(item);
+        if (audioAvailability === "absent") {
+            item.use_audio = false;
+            inputsGroup.append(element("span", { className: "h3u-note", textContent: "(该视频不含音轨)" }));
+        } else {
+            const useAudio = element("input", { type: "checkbox", checked: Boolean(item.use_audio) });
+            useAudio.onchange = () => {
+                item.use_audio = useAudio.checked;
+                setState(node, stateWidget, state);
+                rerender?.();
+            };
+            const suffix = audioAvailability === "unknown" ? "（运行时确认）" : "";
+            inputsGroup.append(element("label", { className: "h3u-check" }, [
+                useAudio,
+                document.createTextNode(`使用视频原声${suffix}`),
+            ]));
+        }
     }
-    controls.querySelector(".h3u-track-actions")?.append(button("重置", () => {
-        startRange.value = startNumber.value = 0;
-        endRange.value = endNumber.value = duration;
-        item.trim_start = 0;
-        item.trim_end = duration;
-        syncTrack();
-        setState(node, stateWidget, state);
+
+    const actionsGroup = element("div", { className: "h3u-trimmer-actions" });
+    if (media instanceof HTMLMediaElement) {
+        const playBtn = element("button", {
+            type: "button",
+            className: "h3u-ghost-btn",
+            onclick: () => {
+                media.currentTime = trimStart;
+                media.play();
+            },
+        }, [svgIcon("play"), document.createTextNode("播放选区")]);
+        const pauseBtn = element("button", {
+            type: "button",
+            className: "h3u-ghost-btn",
+            onclick: () => media.pause(),
+        }, [svgIcon("pause"), document.createTextNode("暂停")]);
+        media.ontimeupdate = () => {
+            if (duration > 0) {
+                playhead.style.left = `${Math.min(100, Math.max(0, (media.currentTime / duration) * 100))}%`;
+                playhead.classList.toggle("active", !media.paused || media.currentTime > 0);
+            }
+            if (media.currentTime >= trimEnd) media.pause();
+        };
+        media.onpause = media.onended = () => {
+            if (media.currentTime <= trimStart || media.currentTime >= trimEnd) playhead.classList.remove("active");
+        };
+        actionsGroup.append(playBtn, pauseBtn);
+    }
+    actionsGroup.append(ghostButton("重置", () => {
+        trimStart = 0;
+        trimEnd = duration;
+        commit();
     }));
+
+    controls.append(
+        header,
+        media ? element("div", { className: "h3u-trimmer-media" }, [media]) : null,
+        stage,
+        element("div", { className: "h3u-trimmer-controls" }, [inputsGroup, actionsGroup]),
+    );
+    controls.replaceChildren(...[...controls.childNodes].filter(Boolean));
+    syncTrack();
     return controls;
 }
 
@@ -790,10 +1051,19 @@ function paintWaveform(canvas, peaks) {
 
 async function waveformPeaks(url, width) {
     const key = `${url}|${width}`;
-    if (WAVEFORM_CACHE.has(key)) return WAVEFORM_CACHE.get(key);
+    const cached = WAVEFORM_CACHE.get(key);
+    const response = await fetch(url, {
+        cache: "no-store",
+        headers: cached ? { "If-None-Match": cached.etag } : {},
+    });
+    if (cached && response.status === 304) return cached.promise;
+    if (!response.ok) throw new Error(`波形文件读取失败 (${response.status})`);
+    if (Number(response.headers.get("Content-Length")) > MAX_WAVEFORM_BYTES) {
+        await response.body?.cancel();
+        throw new Error("文件超过波形预览上限");
+    }
+    const etag = response.headers.get("ETag");
     const promise = (async () => {
-        const response = await fetch(url, { cache: "force-cache" });
-        if (!response.ok) throw new Error(`波形文件读取失败 (${response.status})`);
         const bytes = await response.arrayBuffer();
         const AudioContextClass = globalThis.AudioContext || globalThis.webkitAudioContext;
         if (!AudioContextClass) throw new Error("浏览器不支持 AudioContext");
@@ -814,14 +1084,18 @@ async function waveformPeaks(url, width) {
             await context.close().catch(() => {});
         }
     })();
-    WAVEFORM_CACHE.set(key, promise);
+    if (!etag) {
+        WAVEFORM_CACHE.delete(key);
+        return promise;
+    }
+    WAVEFORM_CACHE.set(key, { etag, promise });
     if (WAVEFORM_CACHE.size > MAX_WAVEFORM_CACHE_ITEMS) {
         WAVEFORM_CACHE.delete(WAVEFORM_CACHE.keys().next().value);
     }
     try {
         return await promise;
     } catch (error) {
-        WAVEFORM_CACHE.delete(key);
+        if (WAVEFORM_CACHE.get(key)?.promise === promise) WAVEFORM_CACHE.delete(key);
         throw error;
     }
 }
@@ -834,132 +1108,384 @@ function setupWaveformPreview(canvas, url, item) {
         canvas.title = "可使用上方播放器定位；为避免占用大量内存，不在浏览器中解码整段波形";
         return;
     }
-    let loading = false;
-    paintWaveformMessage(canvas, "点击加载波形（避免自动解码占用内存）");
-    canvas.title = "点击后才会读取并解码音频波形";
-    canvas.style.cursor = "pointer";
-    canvas.onclick = async (event) => {
-        event.stopPropagation();
-        if (loading) return;
-        loading = true;
+    paintWaveformMessage(canvas, "使用上方「加载波形」按钮查看波形");
+    const button = ghostButton("加载波形", async () => {
+        button.disabled = true;
+        button.textContent = "加载中…";
         paintWaveformMessage(canvas, "正在加载波形…");
         try {
             const peaks = await waveformPeaks(url, canvas.width);
             if (canvas.isConnected) paintWaveform(canvas, peaks);
+            button.remove();
         } catch {
             if (canvas.isConnected) paintWaveformMessage(canvas, "无法解析波形");
-            canvas.title = "浏览器无法解析该音频波形";
-        } finally {
-            loading = false;
+            button.textContent = "重试波形";
+            button.disabled = false;
         }
-    };
+    });
+    return button;
 }
 
-function mediaRow(node, stateWidget, state, slot, kind, rerender) {
-    const item = state[slot];
-    const row = element("section", { className: `h3u-row h3u-row-${kind}` });
-    const ordinal = Number(slot.match(/\d+$/)?.[0] || 0);
-    const isPairedAudio = slot.startsWith("ref_video_audio_");
-    const label = LABELS[slot] || (kind === "image"
-        ? `参考图 ${ordinal}`
-        : kind === "video"
-            ? `参考视频 ${ordinal}`
-            : isPairedAudio
-                ? `视频 ${ordinal} 配对音频`
-                : `独立音频 ${ordinal}`);
-    const header = element("div", { className: "h3u-row-header" }, [
-        element("strong", { textContent: label }),
-    ]);
-    if (linked(node, slot)) header.append(element("span", {
-        textContent: `官方外部端口 ${externalInputName(slot)} 已覆盖本槽`,
-        className: "h3u-linked",
-    }));
-    row.append(header);
-    const accept = kind === "image" ? ".png,.jpg,.jpeg,.webp" : kind === "video" ? ".mp4,.webm,.mov,.mkv" : ".wav,.mp3,.flac,.ogg,.m4a,.aac";
-    const choose = async (file = null) => {
-        try {
-            if (file) {
-                const detected = fileKind(file);
-                if (detected && detected !== kind) {
-                    throw new Error(`该槽位需要${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}，拖入的文件扩展名属于${detected === "image" ? "图片" : detected === "video" ? "视频" : "音频"}`);
-                }
-            }
-            const uploaded = file ? await uploadFile(file) : await upload(accept);
-            if (!uploaded) return;
-            if (uploaded.kind !== kind) {
-                throw new Error(`该槽位需要${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}，实际上传的是${uploaded.kind || "未知媒体"}`);
-            }
-            state[slot] = { ...uploaded, trim_start: 0, trim_end: uploaded.duration || 0, use_audio: false };
-            setState(node, stateWidget, state);
-            rerender();
-        } catch (error) {
-            alert(error.message);
+function slotTagMap(node, state) {
+    const tags = new Map();
+    for (const item of referenceItems(node, state)) {
+        const label = promptMentionLabel(item);
+        if (item.slot.startsWith("ref_video_") && !item.slot.startsWith("ref_video_audio_") && item.kind === "audio") {
+            tags.set(`${item.slot}:orig_audio`, label);
+        } else {
+            tags.set(item.slot, label);
         }
-    };
-    if (!item) {
-        row.append(dropZone(kind, choose));
-        return row;
+    }
+    return tags;
+}
+
+function itemTrimBounds(item) {
+    const duration = Number(item?.duration || 0);
+    const start = Number(item?.trim_start || 0);
+    const end = Number(item?.trim_end || duration);
+    const safeStart = Number.isFinite(start) ? Math.max(0, start) : 0;
+    const safeEnd = Number.isFinite(end) ? Math.max(safeStart, end) : safeStart;
+    return `${safeStart.toFixed(1)}–${safeEnd.toFixed(1)}s`;
+}
+
+function imageSlotCard(node, stateWidget, state, slot, ordinal, tag, rerender, displayTitle = null) {
+    const isLinked = linked(node, slot);
+    const item = state[slot];
+    const choose = makeSlotChooser(node, stateWidget, state, slot, "image", rerender);
+    const labelText = displayTitle || `参考图 ${ordinal}`;
+
+    if (isLinked) {
+        const card = element("div", {
+            className: "h3u-img-card linked",
+            title: `外部端口 ${externalInputName(slot)} 已覆盖本槽`,
+        }, [
+            element("span", { className: "h3u-slot-idx", textContent: `⚡ ${tag || labelText}` }),
+            element("div", { className: "h3u-empty-inner", style: "color:#fcd34d;" }, [
+                svgIcon("plug"),
+                element("span", { textContent: `外部 ${externalInputName(slot)}`, style: "color:#fde68a;font-weight:600;" }),
+            ]),
+        ]);
+        return card;
     }
 
-    header.append(element("span", { textContent: `${item.name} · ${Number(item.duration || 0).toFixed(3)}s`, className: "h3u-name" }));
-    const url = viewUrl(item.path);
-    let media;
-    if (kind === "image") media = element("img", { src: url, loading: "lazy", decoding: "async", className: "h3u-preview" });
-    if (kind === "video") media = element("video", { src: url, controls: true, preload: "metadata", className: "h3u-preview", onclick: (event) => event.stopPropagation() });
-    if (kind === "audio") {
-        media = element("audio", { src: url, controls: true, preload: "metadata", className: "h3u-audio", onclick: (event) => event.stopPropagation() });
+    if (!item) {
+        const card = element("div", {
+            className: "h3u-img-card",
+            ariaLabel: `拖拽或选择${labelText}`,
+            title: `拖拽图片到这里或点击选择（${labelText}）`,
+            onclick: () => choose(),
+        }, [
+            element("span", { className: "h3u-slot-idx", textContent: displayTitle || `0${ordinal}` }),
+            element("div", { className: "h3u-empty-inner" }, [
+                element("div", { className: "h3u-empty-plus", textContent: "+" }),
+                element("span", { textContent: labelText }),
+            ]),
+        ]);
+        return bindSlotDrop(card, "image", choose);
     }
-    const preview = dropZone(kind, choose);
-    preview.classList.add("h3u-drop-filled");
-    preview.replaceChildren(media, element("span", { className: "h3u-drop-replace", textContent: "拖拽可替换" }));
-    row.append(preview);
-    if (kind !== "image") row.append(trimControls(node, stateWidget, state, slot, item, media, kind, url));
-    if (kind === "video") {
-        const audioAvailability = videoAudioAvailability(item);
-        if (audioAvailability === "absent") {
-            item.use_audio = false;
-            row.append(element("span", {
-                className: "h3u-note",
-                textContent: "该视频不含音轨，不能启用“使用视频原声”。",
-            }));
-        } else {
-            const useAudio = element("input", { type: "checkbox", checked: Boolean(item.use_audio) });
-            useAudio.onchange = () => {
-                item.use_audio = useAudio.checked;
+
+    const url = viewUrl(item.path);
+    const card = element("div", {
+        className: "h3u-img-card filled",
+        title: `${item.name}（点击或拖拽可替换）`,
+        onclick: () => choose(),
+    }, [
+        element("span", { className: "h3u-slot-idx", textContent: tag || labelText }),
+        element("div", { className: "h3u-card-actions" }, [
+            iconButton("replace", "替换图片", () => choose()),
+            iconButton("close", "删除图片", () => {
+                delete state[slot];
                 setState(node, stateWidget, state);
                 rerender();
-            };
-            const suffix = audioAvailability === "unknown" ? "（运行时确认音轨）" : "";
-            row.append(element("label", { className: "h3u-check" }, [
-                useAudio,
-                document.createTextNode(` 使用视频原声${suffix}`),
-            ]));
+            }, "danger"),
+        ]),
+        element("img", { src: url, loading: "lazy", decoding: "async", className: "h3u-img-thumb", alt: item.name }),
+        element("div", { className: "h3u-img-caption" }, [
+            element("span", { textContent: item.name }),
+            element("span", { className: "h3u-img-caption-num", textContent: displayTitle ? "" : `#${ordinal}` }),
+        ]),
+    ]);
+    return bindSlotDrop(card, "image", choose);
+}
+
+function videoSlotCard(
+    node,
+    stateWidget,
+    state,
+    videoSlot,
+    pairedSlot,
+    ordinal,
+    vidTag,
+    pairTag,
+    activeVideoTrimmer,
+    setActiveVideoTrimmer,
+    rerender,
+) {
+    const vid = state[videoSlot];
+    const pair = state[pairedSlot];
+    const vidLinked = linked(node, videoSlot);
+    const pairLinked = linked(node, pairedSlot);
+    const isSelVid = activeVideoTrimmer?.kind === "video" && activeVideoTrimmer?.slot === videoSlot;
+    const isSelPair = activeVideoTrimmer?.kind === "paired" && activeVideoTrimmer?.slot === pairedSlot;
+    const chooseVid = makeSlotChooser(node, stateWidget, state, videoSlot, "video", rerender);
+    const choosePair = makeSlotChooser(node, stateWidget, state, pairedSlot, "audio", rerender);
+
+    const card = element("div", {
+        className: `h3u-vid-card${vid ? " filled" : ""}${vidLinked ? " linked-vid" : ""}${isSelVid ? " selected" : isSelPair ? " selected-pair" : ""}`,
+    });
+
+    let vidMain;
+    if (vidLinked) {
+        vidMain = element("div", {
+            className: "h3u-vid-main",
+            title: `外部端口 ${externalInputName(videoSlot)} 已覆盖本槽`,
+        }, [
+            element("span", { className: "h3u-vid-badge", textContent: `⚡ ${vidTag || `V${ordinal}`}` }),
+            element("div", { className: "h3u-empty-inner", style: "color:#fcd34d;" }, [
+                svgIcon("plug"),
+                element("span", { textContent: `外部 ${externalInputName(videoSlot)}`, style: "color:#fde68a;font-weight:600;" }),
+            ]),
+        ]);
+    } else if (!vid) {
+        vidMain = bindSlotDrop(element("div", {
+            className: "h3u-vid-main",
+            ariaLabel: `拖拽或选择参考视频 ${ordinal}`,
+            title: `拖拽视频到这里或点击选择（参考视频 ${ordinal}）`,
+            onclick: () => chooseVid(),
+        }, [
+            element("span", { className: "h3u-vid-badge", textContent: `V${ordinal}` }),
+            element("span", { className: "h3u-vid-empty-icon" }, [svgIcon("play")]),
+            element("span", { className: "h3u-vid-empty-label", textContent: `参考视频 ${ordinal}` }),
+        ]), "video", chooseVid);
+    } else {
+        const audioAvailability = videoAudioAvailability(vid);
+        let audioChip;
+        if (audioAvailability === "absent") {
+            vid.use_audio = false;
+            audioChip = element("span", {
+                className: "h3u-orig-audio-none",
+                title: "该视频不含音轨，不能启用使用视频原声",
+                textContent: "无音轨",
+            });
+        } else {
+            const on = Boolean(vid.use_audio);
+            audioChip = element("button", {
+                type: "button",
+                className: `h3u-orig-audio-chip${on ? " on" : ""}`,
+                title: audioAvailability === "unknown" ? "切换是否提取视频原声（运行时确认音轨）" : "切换是否提取视频原声",
+                textContent: on ? "🔊 原声开" : "🔇 原声关",
+                onclick: (event) => {
+                    event.stopPropagation();
+                    vid.use_audio = !vid.use_audio;
+                    setState(node, stateWidget, state);
+                    rerender();
+                },
+            });
         }
-    }
-    row.append(element("div", { className: "h3u-row-actions" }, [
-        button("替换", () => choose(), "secondary"),
-        button("删除", () => {
-            delete state[slot];
-            setState(node, stateWidget, state);
+
+        const toggleVidTrimmer = () => {
+            setActiveVideoTrimmer(isSelVid ? null : { kind: "video", slot: videoSlot });
             rerender();
-        }, "danger"),
-    ]));
-    return row;
+        };
+        vidMain = bindSlotDrop(element("div", {
+            className: "h3u-vid-main",
+            title: `${vid.name}（点击展开裁剪，或拖拽替换）`,
+            onclick: toggleVidTrimmer,
+        }, [
+            element("span", { className: "h3u-vid-badge", textContent: vidTag || `V${ordinal}` }),
+            element("div", { className: "h3u-card-actions" }, [
+                iconButton("trim", "展开时间轴裁剪", toggleVidTrimmer, isSelVid ? "active" : ""),
+                iconButton("replace", "替换视频", () => chooseVid()),
+                iconButton("close", "删除视频", () => {
+                    delete state[videoSlot];
+                    if (isSelVid) setActiveVideoTrimmer(null);
+                    setState(node, stateWidget, state);
+                    rerender();
+                }, "danger"),
+            ]),
+            element("video", {
+                src: viewUrl(vid.path),
+                preload: "metadata",
+                muted: true,
+                className: "h3u-img-thumb",
+            }),
+            element("div", { className: "h3u-vid-meta-strip" }, [
+                element("span", {
+                    className: "h3u-range-label",
+                    textContent: itemTrimBounds(vid),
+                }, []),
+                audioChip,
+            ]),
+        ]), "video", chooseVid);
+        vidMain.querySelector(".h3u-range-label").dataset.cardRange = videoSlot;
+    }
+
+    const orphanPaired = !(vidLinked || vid?.path) && (pairLinked || pair?.path);
+    let pairedDock;
+    if (pairLinked) {
+        pairedDock = element("div", {
+            className: `h3u-paired-dock linked${orphanPaired ? " warn" : ""}`,
+            title: orphanPaired
+                ? `${externalInputName(pairedSlot)} 必须与同编号 ${externalInputName(videoSlot)} 一起使用；当前缺少对应参考视频。`
+                : `外部端口 ${externalInputName(pairedSlot)} 已覆盖本配对音轨`,
+        }, [
+            element("div", { className: "h3u-paired-dock-label" }, [
+                element("span", { className: "h3u-paired-dock-icon", textContent: orphanPaired ? "⚠" : "⚡" }),
+                element("span", { textContent: orphanPaired ? `缺视频 · 外部 ${externalInputName(pairedSlot)}` : `${pairTag || "配对"} · 外部 ${externalInputName(pairedSlot)}` }),
+            ]),
+        ]);
+    } else if (!pair) {
+        pairedDock = bindSlotDrop(element("div", {
+            className: "h3u-paired-dock",
+            title: `拖入或点击添加视频 ${ordinal} 的配对音轨`,
+            onclick: () => choosePair(),
+        }, [
+            element("div", { className: "h3u-paired-dock-label" }, [
+                element("span", { className: "h3u-paired-dock-icon", textContent: "♫" }),
+                element("span", { textContent: `配对音轨 ${ordinal} · 可选` }),
+            ]),
+            element("span", { className: "h3u-paired-dock-plus", textContent: "+" }),
+        ]), "audio", choosePair);
+    } else {
+        const togglePairTrimmer = () => {
+            setActiveVideoTrimmer(isSelPair ? null : { kind: "paired", slot: pairedSlot });
+            rerender();
+        };
+        pairedDock = bindSlotDrop(element("div", {
+            className: `h3u-paired-dock filled${orphanPaired ? " warn" : ""}`,
+            title: orphanPaired
+                ? `${externalInputName(pairedSlot)} 必须与同编号 ${externalInputName(videoSlot)} 一起使用；当前缺少对应参考视频。`
+                : `${pair.name}（点击展开波形裁剪，或拖拽替换）`,
+            onclick: togglePairTrimmer,
+        }, [
+            element("div", { className: "h3u-paired-dock-label" }, [
+                element("span", { className: "h3u-paired-dock-icon", textContent: orphanPaired ? "⚠" : "♫" }),
+                element("span", { textContent: orphanPaired ? `缺视频 · ${pair.name}` : `${pairTag || "配对"} ${pair.name}` }),
+            ]),
+            element("div", { className: "h3u-mini-actions" }, [
+                iconButton("trim", "裁剪配对音轨", togglePairTrimmer, `h3u-icon-btn-sm${isSelPair ? " active-pair" : ""}`),
+                iconButton("close", "删除配对音轨", () => {
+                    delete state[pairedSlot];
+                    if (isSelPair) setActiveVideoTrimmer(null);
+                    setState(node, stateWidget, state);
+                    rerender();
+                }, "h3u-icon-btn-sm danger"),
+            ]),
+        ]), "audio", choosePair);
+    }
+
+    card.append(vidMain, pairedDock);
+    return card;
+}
+
+function renderMiniWaveBars(seed) {
+    const heights = [35, 72, 48, 92, 65, 40, 84, 96, 52, 74, 42, 88, 60, 34, 78, 56, 90, 46];
+    return element("div", { className: "h3u-aud-mini-wave" }, heights.map((h, idx) => {
+        const pct = ((h + seed * 17 + idx * 11) % 72) + 22;
+        return element("i", { style: `height:${pct}%` });
+    }));
+}
+
+function audioSlotCard(
+    node,
+    stateWidget,
+    state,
+    slot,
+    ordinal,
+    tag,
+    activeAudioSlot,
+    setActiveAudioSlot,
+    quickPreview,
+    rerender,
+) {
+    const isLinked = linked(node, slot);
+    const item = state[slot];
+    const choose = makeSlotChooser(node, stateWidget, state, slot, "audio", rerender);
+
+    if (isLinked) {
+        return element("div", {
+            className: "h3u-aud-card linked",
+            title: `外部端口 ${externalInputName(slot)} 已覆盖本槽`,
+        }, [
+            element("div", { className: "h3u-aud-top" }, [
+                element("span", { className: "h3u-aud-tag h3u-aud-tag-linked", textContent: `⚡ ${tag || `A${ordinal}`}` }),
+            ]),
+            element("div", { className: "h3u-aud-foot" }, [
+                element("span", { className: "h3u-aud-name", style: "color:#fde68a;", textContent: `外部 ${externalInputName(slot)}` }),
+            ]),
+        ]);
+    }
+
+    if (!item) {
+        const card = element("div", {
+            className: "h3u-aud-card",
+            ariaLabel: `拖拽或选择独立音频 ${ordinal}`,
+            title: `拖入音频到这里或点击选择（独立音频 ${ordinal}）`,
+            onclick: () => choose(),
+        }, [
+            element("div", { className: "h3u-aud-empty-top" }, [
+                element("span", { style: "color:var(--h3u-aud);font-size:14px;", textContent: "♫" }),
+                element("span", { textContent: `独立音频 ${ordinal}` }),
+            ]),
+            element("div", { className: "h3u-aud-empty-sub", textContent: "拖入或点击" }),
+        ]);
+        return bindSlotDrop(card, "audio", choose);
+    }
+
+    const isSelected = activeAudioSlot === slot;
+    const isPlaying = quickPreview.isPlaying(slot);
+    const toggleTrimmer = () => {
+        setActiveAudioSlot(isSelected ? null : slot);
+        rerender();
+    };
+    const rangeSpan = element("span", { className: "h3u-aud-range", textContent: itemTrimBounds(item) });
+    rangeSpan.dataset.cardRange = slot;
+
+    const card = element("div", {
+        className: `h3u-aud-card filled${isSelected ? " selected" : ""}`,
+        title: `${item.name}（点击展开波形裁剪，或拖拽替换）`,
+        onclick: toggleTrimmer,
+    }, [
+        element("div", { className: "h3u-aud-top" }, [
+            element("span", { className: "h3u-aud-tag", textContent: tag || `A${ordinal}` }),
+            element("div", { className: "h3u-mini-actions" }, [
+                iconButton(isPlaying ? "pause" : "play", isPlaying ? "暂停试听" : "试听选区", () => {
+                    quickPreview.toggle(slot, item);
+                }, `h3u-icon-btn-md${isPlaying ? " active-aud" : ""}`),
+                iconButton("trim", "展开波形裁剪", toggleTrimmer, `h3u-icon-btn-md${isSelected ? " active-aud" : ""}`),
+                iconButton("replace", "替换音频", () => choose(), "h3u-icon-btn-md"),
+                iconButton("close", "删除音频", () => {
+                    if (quickPreview.isPlaying(slot)) quickPreview.stop();
+                    delete state[slot];
+                    if (isSelected) setActiveAudioSlot(null);
+                    setState(node, stateWidget, state);
+                    rerender();
+                }, "h3u-icon-btn-md danger"),
+            ]),
+        ]),
+        renderMiniWaveBars(ordinal),
+        element("div", { className: "h3u-aud-foot" }, [
+            element("span", { className: "h3u-aud-name", textContent: item.name }),
+            rangeSpan,
+        ]),
+    ]);
+    return bindSlotDrop(card, "audio", choose);
 }
 
 function referenceItems(node, state) {
     const items = [];
     const active = (slot) => linked(node, slot) || Boolean(state[slot]?.path);
+    const media = (slot) => linked(node, slot) ? null : state[slot];
     const source = (slot) => linked(node, slot) ? `外部 ${externalInputName(slot)}` : state[slot]?.name || "节点内文件";
     IMAGE_SLOTS.filter(active).forEach((slot, index) => items.push({
-        tag: `<Picture ${index + 1}>`, kind: "image", slot, media: state[slot], description: `(${source(slot)})`,
+        tag: `<Picture ${index + 1}>`, kind: "image", slot, media: media(slot), description: `(${source(slot)})`,
     }));
     let audioIndex = 1;
     let videoIndex = 1;
     VIDEO_SLOTS.filter(active).forEach((slot) => {
         const audioSlot = slot.replace("ref_video_", "ref_video_audio_");
         if (active(audioSlot)) items.push({
-            tag: `<Audio ${audioIndex++}>`, kind: "audio", slot: audioSlot, media: state[audioSlot], description: `(${source(audioSlot)})`,
+            tag: `<Audio ${audioIndex++}>`, kind: "audio", slot: audioSlot, media: media(audioSlot), description: `(${source(audioSlot)})`,
         });
         else if (
             !linked(node, slot)
@@ -967,11 +1493,11 @@ function referenceItems(node, state) {
             && videoAudioAvailability(state[slot]) !== "absent"
         ) items.push({ tag: `<Audio ${audioIndex++}>`, kind: "audio", slot, media: state[slot], description: "原声" });
         items.push({
-            tag: `<Video ${videoIndex++}>`, kind: "video", slot, media: state[slot], description: `(${source(slot)})`,
+            tag: `<Video ${videoIndex++}>`, kind: "video", slot, media: media(slot), description: `(${source(slot)})`,
         });
     });
     AUDIO_SLOTS.filter(active).forEach((slot) => items.push({
-        tag: `<Audio ${audioIndex++}>`, kind: "audio", slot, media: state[slot], description: `(${source(slot)})`,
+        tag: `<Audio ${audioIndex++}>`, kind: "audio", slot, media: media(slot), description: `(${source(slot)})`,
     }));
     return items;
 }
@@ -1017,7 +1543,7 @@ function promptMentionChip(item) {
     const chip = element("span", {
         className: `h3u-prompt-mention h3u-prompt-mention-${item.kind}`,
         contentEditable: "false",
-        title: `${label} · ${item.media?.name || item.kind}`,
+        title: `${label} · ${item.media?.name || item.description}`,
         ariaLabel: label,
     });
     chip.dataset.mention = label;
@@ -1038,8 +1564,7 @@ function promptEditorValue(editor) {
     }).join("");
 }
 
-function renderPromptEditor(editor, node, state, value) {
-    const references = new Map(referenceItems(node, state).map((item) => [promptMentionLabel(item), item]));
+function renderPromptEditor(editor, references, value) {
     const parts = String(value || "").split(/(@(?:图片|视频|音频)\d+)/g);
     editor.replaceChildren(...parts.map((part) => {
         const item = references.get(part);
@@ -1154,17 +1679,45 @@ function attachPromptEditor(node, getState, resizeNode) {
             open();
         } else if (event.key === "Escape") close();
     };
-    const onBlur = () => setTimeout(close, 150);
+    let referenceKey = null;
+    let retokenize = false;
+    const onBlur = () => setTimeout(() => {
+        close();
+        if (retokenize && document.activeElement !== editor) refresh();
+    }, 150);
     const sync = () => setPromptValue(node, promptWidget, promptEditorValue(editor));
     const refresh = () => {
-        if (promptEditorValue(editor) !== String(promptWidget.value || "")) {
-            renderPromptEditor(editor, node, getState(), promptWidget.value);
+        const items = referenceItems(node, getState());
+        const key = JSON.stringify(items.map(({ tag, slot, media, description }) => [tag, slot, media?.path, description]));
+        const sameText = promptEditorValue(editor) === String(promptWidget.value || "");
+        const focused = document.activeElement === editor;
+        if (sameText && key === referenceKey && (!retokenize || focused)) return;
+        const references = new Map(items.map((item) => [promptMentionLabel(item), item]));
+        if (key !== referenceKey) close();
+        referenceKey = key;
+        if (sameText && focused) {
+            // Keep editable text nodes and the current selection intact during an upload.
+            for (const chip of editor.querySelectorAll("[data-mention]")) {
+                const item = references.get(chip.dataset.mention);
+                if (item) {
+                    const updated = promptMentionChip(item);
+                    chip.title = updated.title;
+                    chip.replaceChildren(...updated.childNodes);
+                } else {
+                    chip.title = "";
+                    chip.textContent = chip.dataset.mention;
+                }
+            }
+            retokenize = true;
+            return;
         }
+        renderPromptEditor(editor, references, promptWidget.value);
+        retokenize = false;
     };
     editor.addEventListener("input", sync);
     editor.addEventListener("keydown", onKeyDown);
     editor.addEventListener("blur", onBlur);
-    renderPromptEditor(editor, node, getState(), promptWidget.value);
+    refresh();
     PROMPT_EDITORS.set(node, { refresh, destroy: () => {
         close();
         resizeObserver?.disconnect();
@@ -1178,50 +1731,8 @@ function attachPromptEditor(node, getState, resizeNode) {
     return true;
 }
 
-function slotCount(state, key, slots, node = null, relatedSlots = []) {
-    const used = slots.reduce((highest, slot, index) => {
-        const related = relatedSlots[index];
-        return state[slot]?.path || (node && linked(node, slot)) || (related && (state[related]?.path || (node && linked(node, related))))
-            ? index + 1
-            : highest;
-    }, 0);
-    const saved = Number(state._ui?.[key]);
-    if (Number.isInteger(saved)) {
-        // Never hide a still-active saved reference or connected socket behind
-        // a stale UI count. This is especially important for paired soundtracks.
-        return Math.min(slots.length, Math.max(used, Math.max(0, saved)));
-    }
-    return Math.max(1, used);
-}
-
-function visibleSlots(slots, count, node, state, relatedSlots = []) {
-    const available = slots.slice(0, count);
-    const active = (slot, index) => Boolean(
-        state[slot]?.path
-        || linked(node, slot)
-        || (relatedSlots[index] && (state[relatedSlots[index]]?.path || linked(node, relatedSlots[index])))
-    );
-    const nextEmpty = available.findIndex((slot, index) => !active(slot, index));
-    return available.filter((slot, index) => active(slot, index) || index === nextEmpty);
-}
-
-function countSelector(node, stateWidget, state, label, key, slots, rerender, relatedSlots = []) {
-    const select = element("select", { className: "h3u-count" });
-    for (let count = 0; count <= slots.length; count++) {
-        select.append(element("option", { value: count, textContent: count, selected: count === slotCount(state, key, slots, node, relatedSlots) }));
-    }
-    select.onchange = () => {
-        const count = Number(select.value);
-        state._ui = { ...state._ui, [key]: count };
-        slots.slice(count).forEach((slot, offset) => {
-            delete state[slot];
-            const related = relatedSlots[count + offset];
-            if (related) delete state[related];
-        });
-        setState(node, stateWidget, state);
-        rerender();
-    };
-    return element("label", { className: "h3u-count-label" }, [document.createTextNode(label), select]);
+function visibleSlots(slots, count = slots.length, _node = null, _state = null, _relatedSlots = []) {
+    return slots.slice(0, Math.min(slots.length, Math.max(0, Number(count) || 0)));
 }
 
 function normalizeState(value) {
@@ -1284,15 +1795,81 @@ function audioReferenceStatus(node, audioTags, promptValue = promptSource(node))
     };
 }
 
+function buildDurationPill(durationState, durationWidget) {
+    if (durationState.autoEnabled) {
+        return statPill("⏱ 按音频自动长度", "dur", "当前已开启按参考音频自动计算生成时长");
+    }
+    if (!durationWidget) return null;
+    const requestedSeconds = Number(durationWidget.value);
+    const effectiveFrames = alignedFrameCountFromSeconds(requestedSeconds);
+    if (!Number.isFinite(requestedSeconds) || requestedSeconds < MIN_OUTPUT_SECONDS || effectiveFrames == null) {
+        return null;
+    }
+    const actualSeconds = effectiveFrames / H3_FPS;
+    const overTrained = effectiveFrames > TRAINED_MAX_FRAMES;
+    const tooltip = `手动目标 ${requestedSeconds.toFixed(3)} 秒 → ${effectiveFrames} 帧 → 实际 ${actualSeconds.toFixed(3)} 秒${overTrained ? "（未限制，已超过常见训练范围）" : ""}`;
+    return statPill(
+        `⏱ ${requestedSeconds.toFixed(1)}s → ${effectiveFrames}帧 (${actualSeconds.toFixed(2)}s)`,
+        overTrained ? "warn" : "dur",
+        tooltip,
+    );
+}
+
 function buildPanel(node, stateWidget) {
     let state = {};
     let resizeFrame = 0;
     let renderFrame = 0;
     let audioStatusElement = null;
     let audioStatusTags = [];
+    let helpOpen = false;
+    let activeVideoTrimmer = null;
+    let activeAudioSlot = null;
     let promptSourceUnsubscribe = () => {};
+
+    let previewEl = null;
+    let previewSlot = null;
+    const stopQuickPreview = (rerenderAfter = false) => {
+        if (previewEl) {
+            previewEl.pause();
+            previewEl.src = "";
+            previewEl = null;
+        }
+        const hadSlot = previewSlot != null;
+        previewSlot = null;
+        if (rerenderAfter && hadSlot) scheduleRender();
+    };
+    const quickPreview = {
+        isPlaying: (slot) => previewSlot === slot && Boolean(previewEl && !previewEl.paused),
+        stop: () => stopQuickPreview(false),
+        toggle: (slot, item) => {
+            if (previewSlot === slot && previewEl) {
+                stopQuickPreview(true);
+                return;
+            }
+            stopQuickPreview(false);
+            if (!item?.path || typeof Audio !== "function") return;
+            const audio = new Audio(viewUrl(item.path));
+            const dur = Number(item.duration || 0);
+            const start = Math.max(0, Number(item.trim_start || 0));
+            const end = dur > 0 ? Math.min(dur, Math.max(start, Number(item.trim_end || dur))) : Infinity;
+            audio.ontimeupdate = () => {
+                if (audio.currentTime >= end) stopQuickPreview(true);
+            };
+            audio.onended = () => stopQuickPreview(true);
+            audio.onloadedmetadata = () => {
+                if (start > 0 && Number.isFinite(start)) audio.currentTime = start;
+            };
+            previewEl = audio;
+            previewSlot = slot;
+            audio.play().catch(() => stopQuickPreview(true));
+            scheduleRender();
+        },
+    };
+
     const restoreState = () => {
+        PENDING_UPLOADS.delete(state);
         state = normalizeState(stateWidget.value);
+        PENDING_UPLOADS.set(state, new Set());
         const normalized = JSON.stringify(state);
         if (stateWidget.value !== normalized) stateWidget.value = normalized;
         PROMPT_EDITORS.get(node)?.refresh();
@@ -1344,115 +1921,184 @@ function buildPanel(node, stateWidget) {
     };
 
     const render = () => {
+        PROMPT_EDITORS.get(node)?.refresh();
         content.replaceChildren();
         audioStatusElement = null;
         audioStatusTags = [];
         const mode = widget(node, "mode")?.value;
         const durationState = syncDurationControls(node);
         const durationWidget = widget(node, "duration");
-        if (!durationState.autoEnabled && durationWidget) {
-            const requestedSeconds = Number(durationWidget.value);
-            const effectiveFrames = alignedFrameCountFromSeconds(requestedSeconds);
-            if (
-                Number.isFinite(requestedSeconds)
-                && requestedSeconds >= MIN_OUTPUT_SECONDS
-                && effectiveFrames != null
-            ) {
-                content.append(element("div", {
-                    className: "h3u-info h3u-duration-preview",
-                    textContent: `手动目标 ${requestedSeconds.toFixed(3)} 秒 → ${effectiveFrames} 帧 → 实际 ${(
-                        effectiveFrames / H3_FPS
-                    ).toFixed(3)} 秒${effectiveFrames > TRAINED_MAX_FRAMES ? "（未限制，已超过常见训练范围）" : ""}。`,
-                }));
-            }
-        }
+        const durationPill = buildDurationPill(durationState, durationWidget);
+
         if (mode === "text_to_video") {
             content.append(
-                panelHeading("文生视频"),
+                element("div", { className: "h3u-topbar" }, [
+                    element("div", { className: "h3u-topbar-left" }, [
+                        element("span", { className: "h3u-title", textContent: "文生视频" }),
+                        element("div", { className: "h3u-stat-pills" }, [durationPill].filter(Boolean)),
+                    ]),
+                ]),
                 element("div", { textContent: "当前模式只使用提示词，节点内媒体不会参与生成。", className: "h3u-empty-state" }),
             );
         } else if (mode === "first_last_frame") {
             content.append(
-                panelHeading("首尾帧", ["外部端口优先"]),
-                sectionHeading("画面锚点", "首帧与尾帧可独立设置"),
+                element("div", { className: "h3u-topbar" }, [
+                    element("div", { className: "h3u-topbar-left" }, [
+                        element("span", { className: "h3u-title", textContent: "首尾帧" }),
+                        element("div", { className: "h3u-stat-pills" }, [
+                            statPill("外部端口优先", "img"),
+                            durationPill,
+                        ].filter(Boolean)),
+                    ]),
+                ]),
+                element("div", { className: "h3u-section" }, [
+                    sectionHeader("画面锚点", "var(--h3u-img)", "首帧与尾帧可独立设置"),
+                    element("div", { className: "h3u-frame-grid" }, [
+                        imageSlotCard(node, stateWidget, state, "first_frame", 1, "首帧", scheduleRender, "首帧"),
+                        imageSlotCard(node, stateWidget, state, "last_frame", 2, "尾帧", scheduleRender, "尾帧"),
+                    ]),
+                ]),
             );
-            content.append(element("div", { className: "h3u-media-grid h3u-frame-grid" }, [
-                mediaRow(node, stateWidget, state, "first_frame", "image", scheduleRender),
-                mediaRow(node, stateWidget, state, "last_frame", "image", scheduleRender),
-            ]));
         } else {
+            if (activeVideoTrimmer && !state[activeVideoTrimmer.slot]?.path) activeVideoTrimmer = null;
+            if (activeAudioSlot && !state[activeAudioSlot]?.path) activeAudioSlot = null;
+
+            const tags = slotTagMap(node, state);
             const imageCount = IMAGE_SLOTS.filter((slot) => linked(node, slot) || state[slot]?.path).length;
             const videoCount = VIDEO_SLOTS.filter((slot) => linked(node, slot) || state[slot]?.path).length;
             const pairedAudioCount = PAIRED_AUDIO_SLOTS.filter((slot) => linked(node, slot) || state[slot]?.path).length;
             const audioCount = AUDIO_SLOTS.filter((slot) => linked(node, slot) || state[slot]?.path).length;
-            content.append(panelHeading("全模态参考", [
-                `图片 ${imageCount}/9`,
-                `视频 ${videoCount}/3`,
-                `配对音频 ${pairedAudioCount}/3`,
-                `独立音频 ${audioCount}/3`,
+
+            content.append(element("div", { className: "h3u-topbar" }, [
+                element("div", { className: "h3u-topbar-left" }, [
+                    element("span", { className: "h3u-title", textContent: "全模态参考" }),
+                    element("div", { className: "h3u-stat-pills" }, [
+                        statPill(`图 ${imageCount}/9`, "img"),
+                        statPill(`视 ${videoCount}/3`, "vid"),
+                        statPill(`音 ${audioCount + pairedAudioCount}/6`, "aud", `配对音轨 ${pairedAudioCount}/3 · 独立音频 ${audioCount}/3`),
+                        durationPill,
+                    ].filter(Boolean)),
+                ]),
+                element("div", { className: "h3u-topbar-right" }, [
+                    ghostButton(helpOpen ? "▾ 收起映射" : "▸ 标签映射 & 帮助", () => {
+                        helpOpen = !helpOpen;
+                        scheduleRender();
+                    }, helpOpen),
+                ]),
             ]));
-            const imageSlotCount = slotCount(state, "image_count", IMAGE_SLOTS, node);
-            const videoSlotCount = slotCount(state, "video_count", VIDEO_SLOTS, node, PAIRED_AUDIO_SLOTS);
-            const audioSlotCount = slotCount(state, "audio_count", AUDIO_SLOTS, node);
-            const visibleImageSlots = visibleSlots(IMAGE_SLOTS, imageSlotCount, node, state);
-            const visibleVideoSlots = visibleSlots(VIDEO_SLOTS, videoSlotCount, node, state, PAIRED_AUDIO_SLOTS);
-            const visibleAudioSlots = visibleSlots(AUDIO_SLOTS, audioSlotCount, node, state);
-            content.append(element("div", { className: "h3u-counts h3u-toolbar" }, [
-                element("strong", { textContent: "节点内槽位" }),
-                countSelector(node, stateWidget, state, "参考图", "image_count", IMAGE_SLOTS, scheduleRender),
-                countSelector(node, stateWidget, state, "参考视频", "video_count", VIDEO_SLOTS, scheduleRender, PAIRED_AUDIO_SLOTS),
-                countSelector(node, stateWidget, state, "独立音频", "audio_count", AUDIO_SLOTS, scheduleRender),
-            ]));
+
             const mapText = mapping(node, state);
-            content.append(helpDetails("使用帮助与标签映射", [
-                element("p", {
-                    className: "h3u-help-copy",
-                    textContent: "点击面板后按 Ctrl+V，可将剪贴板中的图片、视频或音频加入第一个空槽位。",
-                }),
-                element("p", {
-                    className: "h3u-help-copy",
-                    textContent: "ref_video_audio_0～2 是同编号视频的配对音轨；ref_audio_0～2 是独立参考音频。同槽存在节点内素材和外部接口时，外部接口优先。",
-                }),
-                element("pre", { textContent: mapText, className: "h3u-map" }),
-            ]));
+            if (helpOpen) {
+                content.append(element("div", { className: "h3u-help-drawer" }, [
+                    element("p", {
+                        className: "h3u-help-copy",
+                        textContent: "点击面板后按 Ctrl+V，可将剪贴板中的图片、视频或音频加入第一个空槽位；拖拽文件到任意固定槽位可直接放置或替换。",
+                    }),
+                    element("p", {
+                        className: "h3u-help-copy",
+                        textContent: "ref_video_audio_0～2 是同编号视频的配对音轨；ref_audio_0～2 是独立参考音频。同槽存在节点内素材和外部接口时，外部接口优先。",
+                    }),
+                    element("pre", { textContent: mapText, className: "h3u-map-code" }),
+                ]));
+            }
+
             audioStatusTags = [...mapText.matchAll(/<Audio \d+>/g)].map((match) => match[0]);
             if (audioStatusTags.length) {
                 audioStatusElement = element("div");
                 content.append(audioStatusElement);
                 updateAudioStatus();
             }
-            if (visibleImageSlots.length) {
-                content.append(
-                    sectionHeading("参考图片", `${imageCount}/${imageSlotCount} 已使用`),
-                    element("div", { className: "h3u-media-grid h3u-image-grid" }, visibleImageSlots.map((slot) => mediaRow(node, stateWidget, state, slot, "image", scheduleRender))),
-                );
+
+            // Section 1: Fixed 9 Image Slots (3x3)
+            const allImages = visibleSlots(IMAGE_SLOTS, IMAGE_SLOTS.length, node, state);
+            content.append(element("div", { className: "h3u-section" }, [
+                sectionHeader("参考图片", "var(--h3u-img)", `${imageCount}/9 已用 · 常驻 9 槽位，支持拖入/粘贴`),
+                element("div", { className: "h3u-img-grid" }, allImages.map((slot, idx) =>
+                    imageSlotCard(node, stateWidget, state, slot, idx + 1, tags.get(slot) || null, scheduleRender),
+                )),
+            ]));
+
+            // Section 2: Fixed 3 Video + Paired Audio Deck (3 columns) + Expandable Studio Trimmer
+            const allVideos = visibleSlots(VIDEO_SLOTS, VIDEO_SLOTS.length, node, state, PAIRED_AUDIO_SLOTS);
+            const videoSection = element("div", { className: "h3u-section" }, [
+                sectionHeader("参考视频 & 配对音轨", "var(--h3u-vid)", `${videoCount}/3 视频 · ${pairedAudioCount}/3 配对音轨 · 点击裁剪展开时间轴`),
+                element("div", { className: "h3u-deck-3" }, allVideos.map((videoSlot, idx) => {
+                    const pairedSlot = PAIRED_AUDIO_SLOTS[idx];
+                    return videoSlotCard(
+                        node,
+                        stateWidget,
+                        state,
+                        videoSlot,
+                        pairedSlot,
+                        idx + 1,
+                        tags.get(videoSlot) || null,
+                        tags.get(pairedSlot) || null,
+                        activeVideoTrimmer,
+                        (next) => { activeVideoTrimmer = next; },
+                        scheduleRender,
+                    );
+                })),
+            ]);
+
+            if (activeVideoTrimmer && state[activeVideoTrimmer.slot]?.path) {
+                const { kind: trimKind, slot: trimSlot } = activeVideoTrimmer;
+                const trimItem = state[trimSlot];
+                const ordinal = Number(trimSlot.match(/\d+$/)?.[0] || 1);
+                const trimUrl = viewUrl(trimItem.path);
+                const mediaEl = trimKind === "video"
+                    ? element("video", { src: trimUrl, controls: true, preload: "metadata", onclick: (event) => event.stopPropagation() })
+                    : element("audio", { src: trimUrl, controls: true, preload: "metadata", className: "h3u-audio", onclick: (event) => event.stopPropagation() });
+                const title = trimKind === "video" ? `参考视频 ${ordinal} 轨道裁剪` : `视频 ${ordinal} 配对音轨波形裁剪`;
+                const cardRangeEl = videoSection.querySelector(`[data-card-range="${trimSlot}"]`);
+                videoSection.append(trimControls(node, stateWidget, state, trimSlot, trimItem, mediaEl, trimKind, trimUrl, {
+                    title,
+                    onClose: () => {
+                        activeVideoTrimmer = null;
+                        scheduleRender();
+                    },
+                    cardRangeEl,
+                    rerender: scheduleRender,
+                }));
             }
-            const videoPairs = visibleVideoSlots.map((slot) => {
-                const audioSlot = PAIRED_AUDIO_SLOTS[VIDEO_SLOTS.indexOf(slot)];
-                const pair = element("div", { className: "h3u-video-pair" }, [
-                    mediaRow(node, stateWidget, state, slot, "video", scheduleRender),
-                    mediaRow(node, stateWidget, state, audioSlot, "audio", scheduleRender),
-                ]);
-                if (!(linked(node, slot) || state[slot]?.path) && (linked(node, audioSlot) || state[audioSlot]?.path)) {
-                    pair.prepend(element("div", {
-                        className: "h3u-warning",
-                        textContent: `${externalInputName(audioSlot)} 必须与同编号 ${externalInputName(slot)} 一起使用；当前缺少对应参考视频。`,
-                    }));
-                }
-                return pair;
-            });
-            if (videoPairs.length) {
-                content.append(
-                    sectionHeading("参考视频", `${videoPairs.length} 组视频与配对音轨`),
-                    element("div", { className: "h3u-media-grid" }, videoPairs),
-                );
+            content.append(videoSection);
+
+            // Section 3: Fixed 3 Independent Audio Deck (3 columns) + Expandable Studio Trimmer
+            const allAudios = visibleSlots(AUDIO_SLOTS, AUDIO_SLOTS.length, node, state);
+            const audioSection = element("div", { className: "h3u-section" }, [
+                sectionHeader("独立参考音频", "var(--h3u-aud)", `${audioCount}/3 已用 · 常驻 3 槽位`),
+                element("div", { className: "h3u-deck-3" }, allAudios.map((slot, idx) =>
+                    audioSlotCard(
+                        node,
+                        stateWidget,
+                        state,
+                        slot,
+                        idx + 1,
+                        tags.get(slot) || null,
+                        activeAudioSlot,
+                        (next) => { activeAudioSlot = next; },
+                        quickPreview,
+                        scheduleRender,
+                    ),
+                )),
+            ]);
+
+            if (activeAudioSlot && state[activeAudioSlot]?.path) {
+                const trimItem = state[activeAudioSlot];
+                const ordinal = Number(activeAudioSlot.match(/\d+$/)?.[0] || 1);
+                const trimUrl = viewUrl(trimItem.path);
+                const mediaEl = element("audio", { src: trimUrl, controls: true, preload: "metadata", className: "h3u-audio", onclick: (event) => event.stopPropagation() });
+                const cardRangeEl = audioSection.querySelector(`[data-card-range="${activeAudioSlot}"]`);
+                audioSection.append(trimControls(node, stateWidget, state, activeAudioSlot, trimItem, mediaEl, "audio", trimUrl, {
+                    title: `独立音频 ${ordinal} 波形裁剪`,
+                    onClose: () => {
+                        activeAudioSlot = null;
+                        scheduleRender();
+                    },
+                    cardRangeEl,
+                    rerender: scheduleRender,
+                }));
             }
-            if (visibleAudioSlots.length) {
-                content.append(
-                    sectionHeading("独立参考音频", `${audioCount}/${audioSlotCount} 已使用`),
-                    element("div", { className: "h3u-media-grid" }, visibleAudioSlots.map((slot) => mediaRow(node, stateWidget, state, slot, "audio", scheduleRender))),
-                );
-            }
+            content.append(audioSection);
         }
         fitNode();
     };
@@ -1470,28 +2116,22 @@ function buildPanel(node, stateWidget) {
         event.preventDefault();
         event.stopPropagation();
         const errors = [];
-        let changed = false;
+        const pasteState = state;
         for (const file of files) {
+            if (!PENDING_UPLOADS.has(pasteState)) return;
             const kind = fileKind(file);
-            const slot = firstOpenMediaSlot(node, state, kind);
+            const slot = firstOpenMediaSlot(node, pasteState, kind);
             if (!slot) {
                 errors.push(`${kind === "image" ? "图片" : kind === "video" ? "视频" : "音频"}槽位已满：${file.name}`);
                 continue;
             }
             try {
-                const uploaded = await uploadFile(file);
-                if (uploaded.kind !== kind) throw new Error(`媒体类型不匹配：${file.name}`);
-                state[slot] = { ...uploaded, trim_start: 0, trim_end: uploaded.duration || 0, use_audio: false };
-                changed = true;
+                await uploadToSlot(node, stateWidget, pasteState, slot, kind, file, scheduleRender);
             } catch (error) {
                 errors.push(`${file.name}：${error.message}`);
             }
         }
-        if (changed) {
-            setState(node, stateWidget, state);
-            scheduleRender();
-        }
-        if (errors.length) alert(errors.join("\n"));
+        if (errors.length && PENDING_UPLOADS.has(pasteState)) alert(errors.join("\n"));
     });
     const bindPromptSource = () => {
         promptSourceUnsubscribe();
@@ -1589,6 +2229,8 @@ function buildPanel(node, stateWidget) {
     observer?.observe(content);
     const originalRemoved = node.onRemoved;
     node.onRemoved = function () {
+        PENDING_UPLOADS.delete(state);
+        stopQuickPreview(false);
         observer?.disconnect();
         PROMPT_EDITORS.get(node)?.destroy();
         promptSourceUnsubscribe();
@@ -1613,7 +2255,7 @@ if (!document.getElementById(STYLE_ID)) {
     const stylesheet = document.createElement("link");
     stylesheet.id = STYLE_ID;
     stylesheet.rel = "stylesheet";
-    stylesheet.href = new URL("./minimax_h3_unified.css", import.meta.url).href;
+    stylesheet.href = new URL("./minimax_h3_unified.css?v=24", import.meta.url).href;
     document.head.append(stylesheet);
 }
 

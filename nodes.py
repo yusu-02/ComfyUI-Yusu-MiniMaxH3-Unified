@@ -20,6 +20,8 @@ from .media import (
     load_image,
     load_video,
     normalize_audio_for_h3,
+    prepare_video_item,
+    resolve_media_path,
     validate_audio_duration,
     validate_generation_size,
     validate_image_tensor,
@@ -35,6 +37,9 @@ SLOT_LIMITS = {
     "ref_video_audio": 3,
     "ref_audio": 3,
 }
+REFERENCE_SLOTS = tuple(
+    f"{prefix}_{index}" for prefix, count in SLOT_LIMITS.items() for index in range(1, count + 1)
+)
 
 
 def parse_media_state(value: str | dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -210,6 +215,31 @@ def _select_reference_audio(
 
 
 class MiniMaxH3Unified(io.ComfyNode):
+    @classmethod
+    def fingerprint_inputs(cls, mode, media_state="{}", **kwargs):
+        if isinstance(mode, dict):
+            mode = mode.get("mode")
+        if mode == "text_to_video":
+            return ()
+        # Linked strings are unavailable during ComfyUI's cache lookup.
+        if media_state is None:
+            return float("nan")
+        state = parse_media_state(media_state)
+        slots = ("first_frame", "last_frame") if mode == "first_last_frame" else REFERENCE_SLOTS
+        fingerprint = []
+        for slot in slots:
+            path = state.get(slot, {}).get("path")
+            if not path:
+                continue
+            try:
+                info = resolve_media_path(str(path)).stat()
+            except (OSError, ValueError):
+                # An external socket may override a missing internal file.
+                fingerprint.append((slot, None))
+            else:
+                fingerprint.append((slot, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(fingerprint)
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
@@ -427,6 +457,11 @@ class MiniMaxH3Unified(io.ComfyNode):
             raise ValueError(
                 "配对音频缺少同编号视频：" + ", ".join(sorted(orphan_paired_slots))
             )
+
+        for slot, value in video_slots.items():
+            if isinstance(value, dict):
+                paired_slot = slot.replace("ref_video_", "ref_video_audio_")
+                video_slots[slot] = prepare_video_item(value, paired=paired_slot in paired_slots)
 
         # Decode explicit audio once. Its exact trimmed duration is then available
         # before AV latent creation, so the node can calculate H3 length internally.

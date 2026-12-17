@@ -12,6 +12,7 @@ globalThis.h3Test = {
     canonicalInputName, externalInputName, normalizeState, videoAudioAvailability,
     readJsonResponse, syncDurationControls, expandCollapsedAutogrowInputs, ensureNextReferenceInputs,
     clipboardMediaFiles, firstOpenMediaSlot, visibleSlots, referenceItems, normalizePromptMentions,
+    buildPanel, makeSlotChooser, PENDING_UPLOADS, attachPromptEditor, PROMPT_EDITORS, setupWaveformPreview, waveformPeaks,
 };`;
 eval(source);
 
@@ -34,11 +35,11 @@ assert.equal(h3Test.roundHalfToEven(125.5), 126);
 assert.equal(h3Test.videoAudioAvailability({ has_audio: false }), "absent");
 
 const compactSlots = ["slot_1", "slot_2", "slot_3", "slot_4"];
-assert.deepEqual(h3Test.visibleSlots(compactSlots, 4, { inputs: [] }, {}), ["slot_1"]);
-assert.deepEqual(h3Test.visibleSlots(compactSlots, 4, { inputs: [] }, {
+assert.deepEqual(h3Test.visibleSlots(compactSlots, 4, { inputs: [] }, {}), ["slot_1", "slot_2", "slot_3", "slot_4"]);
+assert.deepEqual(h3Test.visibleSlots(compactSlots, 2, { inputs: [] }, {
     slot_1: { path: "first.png" },
     slot_4: { path: "fourth.png" },
-}), ["slot_1", "slot_2", "slot_4"]);
+}), ["slot_1", "slot_2"]);
 
 const tagNode = { inputs: [] };
 const taggedMedia = {
@@ -217,12 +218,140 @@ await assert.rejects(() => h3Test.readJsonResponse({
     text: async () => "not-json",
 }, "上传"), /服务端响应异常/);
 
+function fakeElement(nodeName) {
+    return {
+        nodeName, childNodes: [], style: {}, dataset: {},
+        append(...children) { this.childNodes.push(...children); },
+        replaceChildren(...children) { this.childNodes = children; },
+        addEventListener(name, handler) { this[name] = handler; },
+        querySelectorAll() { return this.childNodes.filter((child) => child.dataset?.mention); },
+    };
+}
+globalThis.document = { createElement: fakeElement, createTextNode: (textContent) => ({ textContent }) };
+globalThis.HTMLElement = class {};
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.FormData = class { append() {} };
+const alerts = [];
+globalThis.alert = (message) => alerts.push(message);
+const uploads = [];
+const success = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+globalThis.api = {
+    apiURL: (url) => url,
+    fetchApi: (url, options) => url === "/upload/image"
+        ? new Promise((resolve) => uploads.push(resolve))
+        : success(JSON.parse(options.body)),
+};
+
+const panelNode = graphNode([]);
+panelNode.widgets = [{ name: "mode", value: "omni_reference" }];
+const mediaWidget = { value: "{}" };
+let panel;
+panelNode.addDOMWidget = (name, type, root) => { panel = root; return {}; };
+h3Test.buildPanel(panelNode, mediaWidget);
+const paste = (...files) => panel.paste({ clipboardData: { files }, preventDefault() {}, stopPropagation() {} });
+const firstPaste = paste({ name: "first.png" });
+const secondPaste = paste({ name: "second.png" });
+assert.equal(uploads.length, 2);
+uploads[1](success({ name: "second.png" }));
+await secondPaste;
+uploads[0](success({ name: "first.png" }));
+await firstPaste;
+assert.equal(JSON.parse(mediaWidget.value).ref_image_1.path, "first.png");
+assert.equal(JSON.parse(mediaWidget.value).ref_image_2.path, "second.png");
+
+const failedPaste = paste(pastedAudio);
+uploads[2]({ ok: false, status: 413 });
+await failedPaste;
+assert.match(alerts.pop(), /413.*--max-upload-size.*512 MiB/);
+const retry = paste(pastedAudio);
+uploads[3](success(pastedAudio));
+await retry;
+assert.equal(JSON.parse(mediaWidget.value).ref_audio_1.path, pastedAudio.name);
+
+const stalePaste = paste(pastedImage, pastedAudio);
+mediaWidget.value = "{}";
+panelNode.onConfigure({});
+uploads[4](success(pastedImage));
+await stalePaste;
+assert.equal(uploads.length, 5);
+assert.equal(mediaWidget.value, "{}");
+
+const manualState = {};
+h3Test.PENDING_UPLOADS.set(manualState, new Set());
+const choose = h3Test.makeSlotChooser(panelNode, mediaWidget, manualState, "ref_image_1", "image", () => {});
+const manual = choose(pastedImage);
+assert.equal(h3Test.firstOpenMediaSlot(panelNode, manualState, "image"), "ref_image_2");
+await choose(pastedImage);
+assert.match(alerts.pop(), /正在上传/);
+manualState.ref_image_1 = { path: "replacement.png" };
+uploads[5](success(pastedImage));
+await manual;
+assert.equal(manualState.ref_image_1.path, "replacement.png");
+assert.match(alerts.pop(), /已变更/);
+
+const host = fakeElement("div");
+const promptWidget = { name: "prompt", value: "使用@图片1", inputEl: { selectionStart: 0, parentElement: host, style: {} } };
+const promptNode = { inputs: [{ name: "ref_image_0", link: null }], widgets: [promptWidget] };
+h3Test.attachPromptEditor(promptNode, () => taggedMedia);
+const editor = host.childNodes[0];
+const refresh = h3Test.PROMPT_EDITORS.get(promptNode).refresh;
+assert.match(editor.childNodes[1].childNodes[0].src, /portrait.png/);
+promptNode.inputs[0].link = 20;
+refresh();
+assert.equal(h3Test.referenceItems(promptNode, taggedMedia)[0].media, null);
+assert.equal(editor.childNodes[1].childNodes[0].nodeName, "span");
+promptNode.inputs[0].link = null;
+refresh();
+assert.match(editor.childNodes[1].childNodes[0].src, /portrait.png/);
+document.activeElement = editor;
+const textNode = editor.childNodes[0];
+textNode.textContent = "改用";
+editor.input();
+refresh();
+assert.equal(editor.childNodes[0], textNode);
+taggedMedia.ref_image_1 = { path: "new.png" };
+refresh();
+assert.equal(editor.childNodes[0], textNode);
+assert.match(editor.childNodes[1].childNodes[0].src, /new.png/);
+
+const canvas = { getContext: () => ({ clearRect() {}, fillText() {} }) };
+const waveButton = h3Test.setupWaveformPreview(canvas, "local.wav", { duration: 300, size: 64 * 1024 * 1024 });
+assert.equal(waveButton.nodeName, "button");
+assert.equal(waveButton.textContent, "加载波形");
+assert.equal(h3Test.setupWaveformPreview(canvas, "local.wav", { duration: 301 }), undefined);
+assert.equal(h3Test.setupWaveformPreview(canvas, "local.wav", { size: 64 * 1024 * 1024 + 1 }), undefined);
+
+let version = 1;
+let decodes = 0;
+globalThis.fetch = async (url, { headers }) => {
+    const etag = `"v${version}"`;
+    if (headers["If-None-Match"] === etag) return { status: 304 };
+    return {
+        ok: true, headers: { get: (key) => key === "ETag" ? etag : null },
+        arrayBuffer: async () => new Float32Array([version / 4]).buffer,
+    };
+};
+globalThis.AudioContext = class {
+    async decodeAudioData(bytes) {
+        decodes++;
+        return { getChannelData: () => new Float32Array(bytes) };
+    }
+    async close() {}
+};
+assert.equal((await h3Test.waveformPeaks("local.wav", 1))[0], 0.25);
+assert.equal((await h3Test.waveformPeaks("local.wav", 1))[0], 0.25);
+version++;
+assert.equal((await h3Test.waveformPeaks("local.wav", 1))[0], 0.5);
+assert.equal(decodes, 2);
+
 const css = fs.readFileSync(new URL("../web/minimax_h3_unified.css", import.meta.url), "utf8");
-assert.match(css, /grid-template-rows:22px 155px 30px/);
-assert.match(css, /\.h3u-row-header/);
-assert.match(css, /\.h3u-row-actions/);
-assert.match(css, /\.h3u-panel-heading/);
-assert.match(css, /\.h3u-details/);
+assert.match(css, /\.h3u-topbar/);
+assert.match(css, /\.h3u-img-grid/);
+assert.match(css, /\.h3u-deck-3/);
+assert.match(css, /\.h3u-trim-window/);
+assert.match(css, /\.h3u-trim-handle-left/);
+assert.match(css, /\.h3u-trim-handle-right/);
 assert.match(css, /\.h3u-at-choice/);
 assert.match(css, /\.h3u-at-preview/);
 assert.match(css, /resize:vertical/);

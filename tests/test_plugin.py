@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import shutil
 import struct
 import sys
@@ -11,7 +12,7 @@ import unittest
 import wave
 from fractions import Fraction
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -205,6 +206,94 @@ def audio(seconds: float = 2.0, sample_rate: int = 32000, channels: int = 1, val
 
 
 class PluginTests(unittest.TestCase):
+    def test_file_fingerprint_changes_on_same_path_replacement(self):
+        fingerprint = nodes.MiniMaxH3Unified.fingerprint_inputs
+        with tempfile.TemporaryDirectory() as temp, patch.object(media.folder_paths, "get_input_directory", return_value=temp):
+            path = Path(temp) / "ref.png"
+            state = json.dumps({"ref_image_1": {"path": path.name}})
+            mode = {"mode": "omni_reference"}
+            missing = fingerprint(mode, state)
+            path.write_bytes(b"old")
+            first = fingerprint(mode, state)
+            self.assertNotEqual(first, missing)
+            self.assertEqual(first, fingerprint(mode, state))
+            changed = path.stat().st_mtime_ns + 2_000_000_000
+            path.write_bytes(b"new")
+            os.utime(path, ns=(changed, changed))
+            self.assertNotEqual(first, fingerprint(mode, state))
+            self.assertEqual(fingerprint("text_to_video", state), ())
+            self.assertEqual(fingerprint("first_last_frame", state), ())
+            self.assertTrue(fingerprint("first_last_frame", {"last_frame": {"path": path.name}}))
+
+    def test_decimal_trim_boundaries(self):
+        item = {"duration": 8, "trim_start": 0.3, "trim_end": 2.3}
+        duration = nodes._state_trim_duration(item, "原声")
+        media.validate_reference_limits({}, {"ref_video_1": 1}, {}, {}, [duration], [duration])
+        media.validate_reference_duration(15.000000000000002)
+        for invalid in (1.999, 15.001, float("nan")):
+            with self.assertRaises(ValueError):
+                media.validate_reference_duration(invalid)
+
+    def test_first_tracks_set_upload_duration_for_both_probes(self):
+        path = Path("tracks.mp4")
+        streams = [
+            {"codec_type": "video", "duration": "3"},
+            {"codec_type": "audio", "duration": "4"},
+            {"codec_type": "video", "duration": "10"},
+            {"codec_type": "audio", "duration": "8"},
+        ]
+        result = types.SimpleNamespace(returncode=0, stdout=json.dumps({"streams": streams, "format": {"duration": "10"}}))
+        with patch.object(media.shutil, "which", return_value="ffprobe"), patch.object(media.subprocess, "run", return_value=result):
+            self.assertEqual(media.validate_uploaded_file(path, "video")["duration"], 3)
+            self.assertEqual(media.validate_uploaded_file(path, "audio")["duration"], 4)
+
+        container = MagicMock()
+        container.duration = 10 * media.av.time_base
+        container.streams.video = [
+            types.SimpleNamespace(duration=None, time_base=Fraction(1, 1000), start_time=100, metadata={"DURATION": "00:00:03.100"}),
+            types.SimpleNamespace(duration=10, time_base=1),
+        ]
+        container.streams.audio = [types.SimpleNamespace(duration=n, time_base=1) for n in (4, 8)]
+        with patch.object(media.shutil, "which", return_value=None), patch.object(media.av, "open") as av_open:
+            av_open.return_value.__enter__.return_value = container
+            self.assertEqual(media.validate_uploaded_file(path, "video")["duration"], 3)
+            self.assertEqual(media.validate_uploaded_file(path, "audio")["duration"], 4)
+            container.streams.video = container.streams.video[:1]
+            container.streams.audio = container.streams.audio[:1]
+            container.streams.video[0].metadata = {}
+            self.assertEqual(media._probe_with_pyav(path)["video_duration"], 0)
+            with self.assertRaisesRegex(ValueError, "首条媒体轨道"):
+                media.validate_uploaded_file(path, "video")
+            with patch.object(media.shutil, "which", return_value="ffprobe"), patch.object(media.subprocess, "run", return_value=result):
+                self.assertEqual(media.validate_uploaded_file(path, "video")["duration"], 3)
+            container.streams.audio = []
+            self.assertEqual(media.validate_uploaded_file(path, "video")["duration"], 10)
+
+    def test_paired_audio_skips_embedded_decoder_and_refreshes_stale_video_duration(self):
+        video = {"path": "multi.mp4", "video_duration": 10, "trim_end": 10, "use_audio": True, "has_audio": True}
+        metadata = {"video_duration": 3, "audio_duration": 3, "has_video": True, "has_audio": True}
+        replacement = audio(4)
+        with (
+            patch.object(media, "resolve_media_path", return_value=Path("multi.mp4")),
+            patch.object(media, "_probe_with_pyav", return_value=metadata),
+            patch.object(media, "_decode_video_rgb24", return_value=torch.zeros(56, 32, 32, 3)) as decode,
+            patch.object(media, "load_audio", side_effect=AssertionError("原声不应解码")),
+            patch.object(nodes, "load_audio", return_value=(replacement, 4)) as load_pair,
+        ):
+            for external in (True, False):
+                state = {"ref_video_1": video, "ref_video_audio_1": {"path": "replacement.wav"}}
+                output = nodes.MiniMaxH3Unified.execute(
+                    mode="omni_reference", clip=object(), vae=object(), audio_vae=object(),
+                    media_state=state, auto_length_from_audio=True,
+                    ref_video_audios={"ref_video_audio_0": replacement} if external else None,
+                )
+                self.assertTrue(video["use_audio"])
+                self.assertEqual(video["video_duration"], 10)
+                self.assertEqual(decode.call_args.args[2], 56 / 24)
+                self.assertEqual(output[2]["waveform"].shape[-1], 4 * 32000)
+                self.assertEqual(official.MiniMaxH3ReferenceToVideo.last_call["length"], 107)
+            load_pair.assert_called_once_with({"path": "replacement.wav"})
+
     def test_public_duration_input_is_float_and_not_length(self):
         schema = nodes.MiniMaxH3Unified.define_schema()
         inputs = schema["inputs"]
@@ -465,6 +554,10 @@ class PluginTests(unittest.TestCase):
                 )
                 self.assertEqual(loaded["waveform"].shape, (1, 1, 200))
                 self.assertEqual(duration, 20.0)
+                _, duration = media.load_audio(
+                    {"path": f"{media.MEDIA_SUBDIR}/audio.wav", "trim_start": 0.3, "trim_end": 2.3}
+                )
+                self.assertEqual(duration, 2.0)
 
     def test_embedded_audio_alignment_pads_late_audio_start(self):
         sample_rate = 10
